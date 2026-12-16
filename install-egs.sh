@@ -81,6 +81,9 @@ PROJECT_NAME="avesha"
 # Worker endpoint overrides (array, matches order of --worker-kubeconfig)
 WORKER_ENDPOINTS=()
 
+# Worker chart OpenShift mode (global.profile.openshift): true only when --worker-openshift is given
+WORKER_OPENSHIFT="false"
+
 # Behavior flags
 GENERATE_CONFIG_ONLY="false"   # --generate-config / --dry-run: build config then exit (no install)
 PRESERVE_CONFIG="false"        # --preserve-config: reuse an existing egs-installer-config.yaml as-is
@@ -155,7 +158,10 @@ backup_existing_config() {
 # Overwrite the working-directory config from the repo template, backing up any existing one first.
 install_repo_config() {
     backup_existing_config
-    cp "$REPO_SRC/egs-installer-config.yaml" "$ORIGINAL_DIR/egs-installer-config.yaml"
+    # In-place run (--local-repo .): the repo template already is the working config
+    if [ "$SAME_DIR" != "true" ]; then
+        cp "$REPO_SRC/egs-installer-config.yaml" "$ORIGINAL_DIR/egs-installer-config.yaml"
+    fi
 }
 
 # Detect whether a component is already present in the cluster.
@@ -434,7 +440,8 @@ Multi-Cluster Mode Skip Flags (use these when installing on MULTIPLE clusters):
         instead of --skip-prometheus and --skip-gpu-operator
 
 Multi-Cluster Mode (Auto-detected):
-  --controller-kubeconfig PATH  Path to controller cluster kubeconfig (auto-detects multi-cluster when used with --worker-kubeconfig)
+  --controller-kubeconfig PATH  Path to controller cluster kubeconfig (auto-detects multi-cluster when used with --worker-kubeconfig;
+                                without --worker-kubeconfig, e.g. a controller-only --skip-worker run, it is used like --kubeconfig)
   --controller-context NAME     Controller cluster context (optional)
   --worker-kubeconfig PATH      Path to worker cluster kubeconfig (can be specified multiple times for multiple workers)
   --worker-context NAME         Worker cluster context (optional, can be specified multiple times, matches order of --worker-kubeconfig)
@@ -448,6 +455,8 @@ Advanced Override Options:
   --controller-endpoint URL  Override the auto-detected controller cluster API endpoint (useful for Rancher or custom API server URLs)
   --worker-endpoint URL      Override the auto-detected worker cluster API endpoint (can be specified multiple times, matches order of --worker-kubeconfig)
   --ui-service-type TYPE     Set UI proxy service type: LoadBalancer, NodePort, or ClusterIP (default: LoadBalancer)
+  --worker-openshift         Install workers in OpenShift mode (global.profile.openshift=true: SCC bindings +
+                             PROFILE_OPENSHIFT for the NSM webhook). Without it, workers use non-OpenShift mode (false)
 
 Worker Registration Mode:
   --register-worker          Register a worker cluster with controller (standalone mode)
@@ -723,6 +732,10 @@ while [[ $# -gt 0 ]]; do
             UI_SERVICE_TYPE="$2"
             shift 2
             ;;
+        --worker-openshift)
+            WORKER_OPENSHIFT="true"
+            shift
+            ;;
         --help|-h)
             show_help
             ;;
@@ -822,6 +835,27 @@ if [ "$MULTI_CLUSTER" = "true" ]; then
     # For multi-cluster, we'll use component-specific kubeconfigs later
     CURRENT_CONTEXT="multi-cluster"
 else
+    # Controller-only run (--controller-kubeconfig without --worker-kubeconfig) is single-cluster mode:
+    # target that kubeconfig instead of silently falling back to $KUBECONFIG / ~/.kube/config
+    if [ -n "$CONTROLLER_KUBECONFIG" ]; then
+        if [ ! -f "$CONTROLLER_KUBECONFIG" ]; then
+            print_error "❌ ERROR: Controller kubeconfig file not found: $CONTROLLER_KUBECONFIG"
+            exit 1
+        fi
+        if [ -n "$KUBECONFIG_PATH" ] && [ "$(realpath "$KUBECONFIG_PATH" 2>/dev/null)" != "$(realpath "$CONTROLLER_KUBECONFIG")" ]; then
+            print_error "❌ ERROR: --kubeconfig and --controller-kubeconfig point to different files. Pass only one of them."
+            exit 1
+        fi
+        if [ -n "$CONTROLLER_CONTEXT" ] && [ -n "$KUBE_CONTEXT" ] && [ "$KUBE_CONTEXT" != "$CONTROLLER_CONTEXT" ]; then
+            print_error "❌ ERROR: --context and --controller-context differ. Pass only one of them."
+            exit 1
+        fi
+        KUBECONFIG_PATH="$CONTROLLER_KUBECONFIG"
+        if [ -n "$CONTROLLER_CONTEXT" ]; then
+            KUBE_CONTEXT="$CONTROLLER_CONTEXT"
+        fi
+    fi
+
     # Single-cluster mode: Set kubeconfig if provided
     if [ -n "$KUBECONFIG_PATH" ]; then
         export KUBECONFIG="$KUBECONFIG_PATH"
@@ -926,16 +960,29 @@ else
     print_success "Downloaded EGS installer"
 fi
 
+# Running inside the checkout itself (--local-repo .): source and destination are the
+# same files, so the copies below (and in install_repo_config) must be skipped.
+SAME_DIR="false"
+if [ "$(cd "$REPO_SRC" && pwd -P)" = "$(cd "$ORIGINAL_DIR" && pwd -P)" ]; then
+    SAME_DIR="true"
+fi
+
 # Copy necessary files to original directory
-print_info "Setting up installation in current directory..."
-cp -r "$REPO_SRC/charts" "$ORIGINAL_DIR/" 2>/dev/null || {
-    print_error "Failed to copy charts directory"
-    exit 1
-}
-cp "$REPO_SRC/egs-installer.sh" "$ORIGINAL_DIR/"
-cp "$REPO_SRC/egs-install-prerequisites.sh" "$ORIGINAL_DIR/"
-cp "$REPO_SRC/egs-uninstall.sh" "$ORIGINAL_DIR/" 2>/dev/null || true
-cp "$REPO_SRC/fetch_egs_slice_token.sh" "$ORIGINAL_DIR/" 2>/dev/null || true
+if [ "$SAME_DIR" = "true" ]; then
+    print_info "Running inside the installer checkout - using its files in place"
+else
+    print_info "Setting up installation in current directory..."
+    # Remove charts left by a previous run so stale files (e.g. old CRDs) can't survive the copy.
+    rm -rf "$ORIGINAL_DIR/charts"
+    cp -r "$REPO_SRC/charts" "$ORIGINAL_DIR/" 2>/dev/null || {
+        print_error "Failed to copy charts directory"
+        exit 1
+    }
+    cp "$REPO_SRC/egs-installer.sh" "$ORIGINAL_DIR/"
+    cp "$REPO_SRC/egs-install-prerequisites.sh" "$ORIGINAL_DIR/"
+    cp "$REPO_SRC/egs-uninstall.sh" "$ORIGINAL_DIR/" 2>/dev/null || true
+    cp "$REPO_SRC/fetch_egs_slice_token.sh" "$ORIGINAL_DIR/" 2>/dev/null || true
+fi
 
 # Use egs-installer-config.yaml from repo as source of truth
 if [ ! -f "$REPO_SRC/egs-installer-config.yaml" ]; then
@@ -1642,6 +1689,12 @@ for ((i=0; i<WORKER_COUNT; i++)); do
     yq eval ".kubeslice_worker_egs[$i].inline_values.global.imageRegistry = \"$IMAGE_REGISTRY\"" -i egs-installer-config.yaml
 done
 
+# Set the worker chart's OpenShift mode (global.profile.openshift): true only with --worker-openshift
+for ((i=0; i<WORKER_COUNT; i++)); do
+    yq eval ".kubeslice_worker_egs[$i].inline_values.global.profile.openshift = $WORKER_OPENSHIFT" -i egs-installer-config.yaml
+done
+print_info "Worker OpenShift mode (global.profile.openshift): $WORKER_OPENSHIFT"
+
 # Override controller endpoint if provided (useful for Rancher or custom API server URLs)
 if [ -n "$CONTROLLER_ENDPOINT" ]; then
     print_info "Overriding controller endpoint with: $CONTROLLER_ENDPOINT"
@@ -1977,6 +2030,9 @@ fi  # end: if [ "$CONFIG_PRESERVED" != "true" ] (config generation block 2)
 
 if [ "$CONFIG_PRESERVED" = "true" ]; then
     print_success "Using preserved configuration: $ORIGINAL_DIR/egs-installer-config.yaml"
+    if [ "$WORKER_OPENSHIFT" = "true" ]; then
+        print_warning "--worker-openshift ignored with --preserve-config; set kubeslice_worker_egs[].inline_values.global.profile.openshift in the config instead"
+    fi
 else
     print_success "Configuration updated successfully!"
 fi

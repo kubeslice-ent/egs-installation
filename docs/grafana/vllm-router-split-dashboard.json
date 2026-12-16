@@ -1,0 +1,319 @@
+{
+  "uid": "router-split",
+  "title": "vLLM router: split per backend (per cluster)",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Requests per backend (rate, req/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model, server) (rate(vllm:request_latency_seconds_count{model=~\"$model\"}[2m]))",
+          "legendFormat": "{{model}} / {{server}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ]
+    },
+    {
+      "type": "bargauge",
+      "title": "Requests per backend in the selected time range",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "orientation": "horizontal",
+        "displayMode": "gradient"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model, server) (increase(vllm:request_latency_seconds_count{model=~\"$model\"}[$__range]))",
+          "legendFormat": "{{model}} / {{server}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Share of requests per backend, within each model (%)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * sum by (model, server) (rate(vllm:request_latency_seconds_count{model=~\"$model\"}[2m])) / on (model) group_left () sum by (model) (rate(vllm:request_latency_seconds_count{model=~\"$model\"}[2m]))",
+          "legendFormat": "{{model}} / {{server}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Healthy backends",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "group by (namespace, pod, server, model) (vllm:request_latency_seconds_count{model=~\"$model\"}) * on (namespace, pod, server) group_left () vllm:healthy_pods_total{server!=\"\"}\nor on (namespace, pod, server)\nlabel_replace(vllm:healthy_pods_total{server!=\"\"} unless on (namespace, pod, server) vllm:request_latency_seconds_count, \"model\", \"no requests yet\", \"\", \"\")",
+          "legendFormat": "{{model}} / {{server}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Running requests per backend",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "group by (namespace, pod, server, model) (vllm:request_latency_seconds_count{model=~\"$model\"}) * on (namespace, pod, server) group_left () vllm:num_requests_running{server!=\"\"}\nor on (namespace, pod, server)\nlabel_replace(vllm:num_requests_running{server!=\"\"} unless on (namespace, pod, server) vllm:request_latency_seconds_count, \"model\", \"no requests yet\", \"\", \"\")",
+          "legendFormat": "{{model}} / {{server}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Router QPS per backend (router's own gauge)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "group by (namespace, pod, server, model) (vllm:request_latency_seconds_count{model=~\"$model\"}) * on (namespace, pod, server) group_left () vllm:current_qps{server!=\"\"}\nor on (namespace, pod, server)\nlabel_replace(vllm:current_qps{server!=\"\"} unless on (namespace, pod, server) vllm:request_latency_seconds_count, \"model\", \"no requests yet\", \"\", \"\")",
+          "legendFormat": "{{model}} / {{server}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Output tokens per backend (tokens/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model, server) (rate(vllm:output_tokens_total{model=~\"$model\"}[2m]))",
+          "legendFormat": "{{model}} / {{server}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Requests received by the router (req/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model) (rate(vllm:num_incoming_requests_total{model=~\"$model\"}[2m]))",
+          "legendFormat": "{{model}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          }
+        }
+      ]
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "ds",
+        "label": "Cluster",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0,
+        "refresh": 1,
+        "multi": false,
+        "includeAll": false,
+        "options": [],
+        "regex": ""
+      },
+      {
+        "name": "model",
+        "label": "Model",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${ds}"
+        },
+        "query": {
+          "query": "label_values(vllm:request_latency_seconds_count, model)",
+          "refId": "StandardVariableQuery"
+        },
+        "definition": "label_values(vllm:request_latency_seconds_count, model)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "hide": 0,
+        "options": [],
+        "regex": ""
+      }
+    ]
+  }
+}

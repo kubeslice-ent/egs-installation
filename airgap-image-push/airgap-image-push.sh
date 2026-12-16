@@ -74,6 +74,7 @@ IMAGES=(
 "harbor.saas1.smart-scaler.io/avesha/aveshasystems/wireguard-server.alpine:1.0.0"
 "harbor.saas1.smart-scaler.io/avesha/aveshasystems/worker-installer:1.10.0"
 "harbor.saas1.smart-scaler.io/avesha/aveshasystems/worker-operator-ent-egs:1.15.4"
+"harbor.saas1.smart-scaler.io/smartscaler/egs-ai-gateway-poc:lmstack-router-v0.1.14-egs-failover1-202612140829"
 )
 
 DRY_RUN=false

@@ -49,6 +49,10 @@ The EGS Worker requires several components to be properly configured before inst
 - PV provisioner support in the underlying infrastructure
 - Access to container registry with EGS and NVIDIA images
 - Proper RBAC permissions for monitoring and GPU operations
+- For workload endpoints, AI gateways and service profiles: an ingress-nginx controller with a
+  wildcard DNS record and certificate for the cluster's endpoint domain, and outbound access to the
+  model router and LiteLLM charts and images. See
+  [Workload Endpoints and Service Profiles](Workload-Endpoints-and-Service-Profiles.md), steps 1, 2 and 7
 
 ## EGS Installer Configuration
 

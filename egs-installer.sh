@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Define the script version
-SCRIPT_VERSION="1.18.0"
+SCRIPT_VERSION="1.18.1"
 
 # Check if the script is running in Bash
 if [ -z "$BASH_VERSION" ]; then
@@ -1497,6 +1497,7 @@ display_summary() {
     echo "│ 📚 Refer to documentation https://docs.avesha.io/documentation/enterprise-egs for   |" 
     echo "|    additional configuration options.                                                │"
     echo "└─────────────────────────────────────────────────────────────────────────────────────┘"
+    print_endpoint_setup_notes
 }
 
 install_or_upgrade_helm_chart() {
@@ -2828,6 +2829,253 @@ merge_inline_values() {
     echo "$combined_values_file"
 }
 
+# ── Workload endpoint settings ──────────────────────────────────────────────────────────────
+# Workload endpoints, service profiles and AI gateways need three values that depend on the
+# clusters: the endpoint domain of every worker, the URL of the inference auth server, and the
+# endpoint domain the api-gw composes AI gateway URLs with. On OpenShift they are read from the
+# clusters, so the config can be left as shipped. A value set in the config is never changed.
+# See docs/Workload-Endpoints-and-Service-Profiles.md.
+
+ENDPOINT_CA_CONFIGMAP="egs-endpoint-ca"
+INFERENCE_AUTH_SERVICE="egs-inference-auth-server"
+ENDPOINT_SETUP_NOTES=()
+
+# True when a setting was left unset: empty, null or the placeholder the config ships with.
+endpoint_setting_unset() {
+    case "$1" in
+    "" | null | *example.com*) return 0 ;;
+    esac
+    return 1
+}
+
+# Prints the OpenShift apps domain of a cluster (apps.<cluster>.<base domain>). Prints nothing on
+# other Kubernetes, or when the cluster does not answer.
+openshift_apps_domain() {
+    kubectl --kubeconfig "$1" --context "$2" --request-timeout=20s \
+        get ingresses.config.openshift.io cluster -o jsonpath='{.spec.domain}' 2>/dev/null || true
+}
+
+# Prints the domain of the wildcard route that sends workload endpoints to ingress-nginx on a
+# cluster, or nothing when there is no such route yet.
+wildcard_route_domain() {
+    local host
+    host=$(kubectl --kubeconfig "$1" --context "$2" --request-timeout=20s \
+        get routes.route.openshift.io -A \
+        -o jsonpath='{range .items[?(@.spec.wildcardPolicy=="Subdomain")]}{.spec.to.name}{" "}{.spec.host}{"\n"}{end}' \
+        2>/dev/null | awk '$1 ~ /ingress-nginx/ { print $2; exit }') || true
+    if [ -n "$host" ]; then
+        echo "${host#*.}"
+    fi
+}
+
+# Prints the URL of the route to the inference auth server on the controller cluster, or nothing
+# when there is no such route yet.
+inference_auth_route_url() {
+    local kubeconfig=$1 kubecontext=$2 namespace=$3 line host termination
+    line=$(kubectl --kubeconfig "$kubeconfig" --context "$kubecontext" --request-timeout=20s \
+        -n "$namespace" get routes.route.openshift.io \
+        -o jsonpath="{range .items[?(@.spec.to.name==\"$INFERENCE_AUTH_SERVICE\")]}{.spec.host}{\" \"}{.spec.tls.termination}{\"\\n\"}{end}" \
+        2>/dev/null | head -n 1) || true
+    read -r host termination <<<"$line" || true
+    if [ -n "$host" ]; then
+        if [ -n "$termination" ]; then
+            echo "https://$host/validate"
+        else
+            echo "http://$host/validate"
+        fi
+    fi
+}
+
+# Writes one value into the input YAML. The value is passed through the environment so that it
+# is never interpreted as a yq expression.
+set_config_value() {
+    local yaml_file=$1 path=$2 value=$3
+    ENDPOINT_VALUE="$value" yq e -i "$path = strenv(ENDPOINT_VALUE)" "$yaml_file"
+}
+
+derive_workload_endpoint_settings() {
+    local yaml_file=$1
+    local controller_namespace="${KUBESLICE_CONTROLLER_NAMESPACE:-kubeslice-controller}"
+    [ "$controller_namespace" = "null" ] && controller_namespace="kubeslice-controller"
+
+    echo "-----------------------------------------"
+    echo "🔍 Workload endpoint settings: reading the values left unset from the clusters..."
+
+    # Controller cluster: its apps domain and the route to the inference auth server.
+    local ctrl_kubeconfig="" ctrl_context="" ctrl_apps_domain="" auth_url="" auth_route_found="false"
+    read -r ctrl_kubeconfig ctrl_context < <(kubeaccess_precheck "workload endpoint settings" \
+        "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
+        "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT" false 2>/dev/null) || true
+    if [ -n "$ctrl_kubeconfig" ] && [ -n "$ctrl_context" ]; then
+        ctrl_apps_domain=$(openshift_apps_domain "$ctrl_kubeconfig" "$ctrl_context")
+        if [ -n "$ctrl_apps_domain" ]; then
+            auth_url=$(inference_auth_route_url "$ctrl_kubeconfig" "$ctrl_context" "$controller_namespace")
+            if [ -n "$auth_url" ]; then
+                auth_route_found="true"
+            else
+                auth_url="https://egs-auth.$ctrl_apps_domain/validate"
+            fi
+        fi
+    fi
+
+    # Worker clusters: the endpoint domain of each, and the auth URL they all call.
+    local worker_count i
+    local controller_cluster_domain="" first_domain="" auth_url_used="false"
+    local not_set=()
+    worker_count=$(yq e '.kubeslice_worker_egs | length' "$yaml_file")
+    for ((i = 0; i < worker_count; i++)); do
+        local name skip use_global kubeconfig kubecontext
+        name=$(yq e ".kubeslice_worker_egs[$i].name" "$yaml_file")
+        skip=$(yq e ".kubeslice_worker_egs[$i].skip_installation" "$yaml_file")
+        if [ "$skip" = "true" ]; then
+            continue
+        fi
+        use_global=$(yq e ".kubeslice_worker_egs[$i].use_global_kubeconfig" "$yaml_file")
+        if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
+            use_global="true"
+        fi
+        kubeconfig=$(yq e ".kubeslice_worker_egs[$i].kubeconfig" "$yaml_file")
+        kubecontext=$(yq e ".kubeslice_worker_egs[$i].kubecontext" "$yaml_file")
+
+        local worker_kubeconfig="" worker_context="" apps_domain="" route_domain=""
+        read -r worker_kubeconfig worker_context < <(kubeaccess_precheck "workload endpoint settings: $name" \
+            "$use_global" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
+            "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
+        if [ -n "$worker_kubeconfig" ] && [ -n "$worker_context" ]; then
+            apps_domain=$(openshift_apps_domain "$worker_kubeconfig" "$worker_context")
+            if [ -n "$apps_domain" ]; then
+                route_domain=$(wildcard_route_domain "$worker_kubeconfig" "$worker_context")
+            fi
+        fi
+
+        local domain
+        domain=$(yq e ".kubeslice_worker_egs[$i].inline_values.aiops.predictorIngressDomain // \"\"" "$yaml_file")
+        if endpoint_setting_unset "$domain"; then
+            domain=""
+            if [ -n "$route_domain" ]; then
+                domain="$route_domain"
+            elif [ -n "$apps_domain" ]; then
+                # apps.<cluster>.<base domain> -> inference.<cluster>.<base domain>
+                domain="inference.${apps_domain#apps.}"
+            fi
+            if [ -n "$domain" ]; then
+                set_config_value "$yaml_file" ".kubeslice_worker_egs[$i].inline_values.aiops.predictorIngressDomain" "$domain"
+                echo "✔️ $name: workload endpoint domain set to $domain"
+            else
+                not_set+=("$name endpoint domain")
+                echo "⚠️  $name: workload endpoint domain is not set and could not be read from the cluster."
+            fi
+        else
+            echo "ℹ️  $name: workload endpoint domain kept as configured: $domain"
+        fi
+        if [ -n "$apps_domain" ] && [ -n "$domain" ] && [ "$route_domain" != "$domain" ]; then
+            ENDPOINT_SETUP_NOTES+=("$name: no wildcard route for *.$domain reaches ingress-nginx yet. Workload endpoints on this cluster need it (guide, steps 1 and 2).")
+        fi
+
+        local worker_auth_url
+        worker_auth_url=$(yq e ".kubeslice_worker_egs[$i].inline_values.aiops.predictorAuthUrl // \"\"" "$yaml_file")
+        if endpoint_setting_unset "$worker_auth_url"; then
+            if [ -n "$auth_url" ]; then
+                set_config_value "$yaml_file" ".kubeslice_worker_egs[$i].inline_values.aiops.predictorAuthUrl" "$auth_url"
+                auth_url_used="true"
+                echo "✔️ $name: inference auth URL set to $auth_url"
+            else
+                not_set+=("$name auth URL")
+                echo "⚠️  $name: inference auth URL is not set and could not be read from the controller cluster."
+            fi
+        else
+            echo "ℹ️  $name: inference auth URL kept as configured: $worker_auth_url"
+        fi
+
+        if [ -n "$domain" ]; then
+            if [ -z "$first_domain" ]; then
+                first_domain="$domain"
+            fi
+            if [ -z "$controller_cluster_domain" ] && [ -n "$apps_domain" ] && [ "$apps_domain" = "$ctrl_apps_domain" ]; then
+                controller_cluster_domain="$domain"
+            fi
+        fi
+    done
+
+    if [ "$auth_url_used" = "true" ] && [ "$auth_route_found" != "true" ]; then
+        local auth_host="${auth_url#https://}"
+        auth_host="${auth_host%/validate}"
+        ENDPOINT_SETUP_NOTES+=("The inference auth server has no route yet. Once the controller is installed, run: oc -n $controller_namespace create route edge egs-inference-auth --service=$INFERENCE_AUTH_SERVICE --port=http --hostname=$auth_host")
+    fi
+
+    # api-gw: the domain AI gateway URLs are composed with. The worker on the controller cluster
+    # when there is one, otherwise the first worker.
+    if [ "$(yq e '.kubeslice_ui_egs | type' "$yaml_file")" = "!!map" ]; then
+        local apigw_domain
+        apigw_domain=$(yq e '.kubeslice_ui_egs.inline_values.kubeslice.apigw.workloadEndpointDomain // ""' "$yaml_file")
+        if endpoint_setting_unset "$apigw_domain"; then
+            apigw_domain="${controller_cluster_domain:-$first_domain}"
+            if [ -n "$apigw_domain" ]; then
+                set_config_value "$yaml_file" ".kubeslice_ui_egs.inline_values.kubeslice.apigw.workloadEndpointDomain" "$apigw_domain"
+                echo "✔️ api-gw: workload endpoint domain set to $apigw_domain"
+            else
+                not_set+=("api-gw endpoint domain")
+                echo "⚠️  api-gw: workload endpoint domain is not set and no worker has one to take it from."
+            fi
+        else
+            echo "ℹ️  api-gw: workload endpoint domain kept as configured: $apigw_domain"
+        fi
+    fi
+
+    # Private CA of the endpoint certificates: used when the ConfigMap the guide names is there.
+    if [ -n "$ctrl_kubeconfig" ] && [ -n "$ctrl_context" ]; then
+        local ca_keys ca_key=""
+        ca_keys=$(kubectl --kubeconfig "$ctrl_kubeconfig" --context "$ctrl_context" --request-timeout=20s \
+            -n "$controller_namespace" get configmap "$ENDPOINT_CA_CONFIGMAP" \
+            -o go-template='{{range $key, $value := .data}}{{$key}}{{"\n"}}{{end}}' 2>/dev/null) || true
+        if [ -n "$ca_keys" ]; then
+            if echo "$ca_keys" | grep -qx 'ca.crt'; then
+                ca_key="ca.crt"
+            else
+                ca_key=$(echo "$ca_keys" | head -n 1)
+            fi
+            if [ "$(yq e '.kubeslice_ui_egs | type' "$yaml_file")" = "!!map" ] &&
+                endpoint_setting_unset "$(yq e '.kubeslice_ui_egs.inline_values.kubeslice.apigw.vllmRouter.endpointCAConfigMap // ""' "$yaml_file")"; then
+                set_config_value "$yaml_file" ".kubeslice_ui_egs.inline_values.kubeslice.apigw.vllmRouter.endpointCAConfigMap" "$ENDPOINT_CA_CONFIGMAP"
+                set_config_value "$yaml_file" ".kubeslice_ui_egs.inline_values.kubeslice.apigw.vllmRouter.endpointCAKey" "$ca_key"
+                echo "✔️ api-gw: endpoint CA taken from ConfigMap $ENDPOINT_CA_CONFIGMAP (key $ca_key)"
+            fi
+            if [ "$(yq e '.kubeslice_controller_egs | type' "$yaml_file")" = "!!map" ] &&
+                endpoint_setting_unset "$(yq e '.kubeslice_controller_egs.inline_values.egs.gprManager.endpointCAConfigMap // ""' "$yaml_file")"; then
+                set_config_value "$yaml_file" ".kubeslice_controller_egs.inline_values.egs.gprManager.endpointCAConfigMap" "$ENDPOINT_CA_CONFIGMAP"
+                echo "✔️ gpr-manager: endpoint CA taken from ConfigMap $ENDPOINT_CA_CONFIGMAP"
+            fi
+        fi
+    fi
+
+    # The controller and UI values were read before this ran: read them again.
+    KUBESLICE_CONTROLLER_INLINE_VALUES=$(yq e '.kubeslice_controller_egs.inline_values // {}' "$yaml_file")
+    KUBESLICE_UI_INLINE_VALUES=$(yq e '.kubeslice_ui_egs.inline_values // {}' "$yaml_file")
+
+    if [ "${#not_set[@]}" -gt 0 ]; then
+        local item list=""
+        for item in "${not_set[@]}"; do
+            list="${list:+$list, }$item"
+        done
+        ENDPOINT_SETUP_NOTES+=("Not set, and not readable from the cluster (not OpenShift, or not reachable): $list. Set aiops.predictorIngressDomain, aiops.predictorAuthUrl and kubeslice.apigw.workloadEndpointDomain in $(basename "$yaml_file"): workload endpoints, service profiles and AI gateways do not work until then.")
+    fi
+    print_endpoint_setup_notes
+    echo "-----------------------------------------"
+}
+
+# Prints what is still to do for workload endpoints. Called after the values are derived and
+# again in the summary at the end of the run.
+print_endpoint_setup_notes() {
+    if [ "${#ENDPOINT_SETUP_NOTES[@]}" -eq 0 ]; then
+        return 0
+    fi
+    echo "⚠️  Workload endpoints: still to do (docs/Workload-Endpoints-and-Service-Profiles.md)"
+    local note
+    for note in "${ENDPOINT_SETUP_NOTES[@]}"; do
+        echo "    - $note"
+    done
+}
+
 # Initialize skip flags with default values
 SKIP_PRECHECKS="false"
 SKIP_CONTROLLER_INSTALL="false"
@@ -2904,6 +3152,9 @@ if [ -n "$EGS_INPUT_YAML" ]; then
         parse_yaml "$EGS_INPUT_YAML"
         echo "🔍 Calling validate_paths..."
         validate_paths
+        # The config ships with placeholder endpoint settings. Fill them in from the clusters
+        # where that is possible, and say what is still to do.
+        derive_workload_endpoint_settings "$EGS_INPUT_YAML"
     else
         echo "❌ yq command not found. Please install yq to use the --input-yaml option."
         exit 1

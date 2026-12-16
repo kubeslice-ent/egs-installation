@@ -47,6 +47,10 @@ The EGS Controller requires several components to be properly configured before 
 - PV provisioner support in the underlying infrastructure
 - Access to container registry with EGS images
 - Proper RBAC permissions for monitoring and database operations
+- For workload endpoints, AI gateways and service profiles: the inference auth server
+  (`egs-inference-auth-server`) reachable from every worker cluster, and, with a private CA on the
+  endpoint certificates, that CA in a ConfigMap. See
+  [Workload Endpoints and Service Profiles](Workload-Endpoints-and-Service-Profiles.md), steps 2 and 3
 
 ## EGS Installer Configuration
 
