@@ -464,7 +464,8 @@ Advanced Override Options:
                              (global.profile.openshift=true: SCC bindings + PROFILE_OPENSHIFT for the NSM
                              webhook), privileged NSM and SPIRE (spire-server as root), and on the OpenShift
                              clusters node-exporter on port 9101, no prometheus-operator admission webhooks/TLS
-                             and Envoy Gateway UID/GID left to the SCC. Without it, none of these are set
+                             and Envoy Gateway UID/GID left to the SCC. Without it, none of these are set.
+                             Applies to every worker: mixed OpenShift and non-OpenShift workers are not supported
 
 Worker Registration Mode:
   --register-worker          Register a worker cluster with controller (standalone mode)
