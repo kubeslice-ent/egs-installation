@@ -244,20 +244,22 @@ kubeslice_worker_egs:
       global:
         imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshasystems # Docker registry for worker images
         profile:
-          openshift: true                      # chart's OpenShift mode: SCC bindings, PROFILE_OPENSHIFT for the NSM webhook
-      nsm:
-        nsmgr:
-          containerSecurityContext:
-            privileged: true                   # OpenShift/SELinux: needed to reach the spire agent socket on the node hostPath
-        admission-webhook:
-          admissionWebhook:
-            containerSecurityContext:
-              privileged: true                 # same as nsmgr
-        spire:
-          spire-server:
-            securityContext:
-              privileged: true                 # OpenShift: needs root + spc_t to write the hostPath /run/spire/data (root:root 0755, SELinux enforcing)
-              runAsUser: 0
+          openshift: false                     # true only on OpenShift: SCC bindings, PROFILE_OPENSHIFT for the NSM webhook (install-egs.sh: --worker-openshift)
+      # OpenShift only: install-egs.sh --worker-openshift sets these. For a config-based install
+      # on OpenShift, set profile.openshift above to true and uncomment this block.
+      # nsm:
+      #   nsmgr:
+      #     containerSecurityContext:
+      #       privileged: true                 # SELinux: needed to reach the spire agent socket on the node hostPath
+      #   admission-webhook:
+      #     admissionWebhook:
+      #       containerSecurityContext:
+      #         privileged: true               # same as nsmgr
+      #   spire:
+      #     spire-server:
+      #       securityContext:
+      #         privileged: true               # needs root + spc_t to write the hostPath /run/spire/data (root:root 0755, SELinux enforcing)
+      #         runAsUser: 0
       kubesliceNetworking:
         enabled: true        # enable/disable network component installation
       aiops:
@@ -393,19 +395,21 @@ additional_apps:
     values_file: ""                             # Path to an external values file, if any
     #### Inline Helm Values for Prometheus ####
     inline_values:
-      prometheus-node-exporter:
-        service:
-          port: 9101                           # OpenShift's built-in node-exporter already holds host port 9100
-          targetPort: 9101
-        tolerations:
-          - operator: Exists                   # also run on the control-plane node
-      prometheusOperator:
-        admissionWebhooks:
-          enabled: false                       # OpenShift: webhook cert-gen job hardcodes runAsUser 2000, rejected by SCC
-          patch:
-            enabled: false
-        tls:
-          enabled: false
+      # OpenShift only: install-egs.sh --worker-openshift sets these on the OpenShift clusters.
+      # For a config-based install on OpenShift, uncomment this block.
+      # prometheus-node-exporter:
+      #   service:
+      #     port: 9101                         # OpenShift's built-in node-exporter already holds host port 9100
+      #     targetPort: 9101
+      #   tolerations:
+      #     - operator: Exists                 # also run on the control-plane node
+      # prometheusOperator:
+      #   admissionWebhooks:
+      #     enabled: false                     # webhook cert-gen job hardcodes runAsUser 2000, rejected by the SCC
+      #     patch:
+      #       enabled: false
+      #   tls:
+      #     enabled: false
       prometheus:
         service:
           type: NodePort                     # Service type for Prometheus
@@ -499,16 +503,18 @@ additional_apps:
     values_file: ""                            # Path to an external values file, if any
     #### Inline Helm Values for Envoy Gateway ####
     inline_values:
-      deployment:
-        envoyGateway:
-          securityContext:
-            runAsUser: null                    # OpenShift: let the SCC assign the UID
-            runAsGroup: null
-      certgen:
-        job:
-          securityContext:
-            runAsUser: null
-            runAsGroup: null
+      # OpenShift only: install-egs.sh --worker-openshift sets these on the OpenShift clusters.
+      # For a config-based install on OpenShift, uncomment this block.
+      # deployment:
+      #   envoyGateway:
+      #     securityContext:
+      #       runAsUser: null                  # let the SCC assign the UID
+      #       runAsGroup: null
+      # certgen:
+      #   job:
+      #     securityContext:
+      #       runAsUser: null
+      #       runAsGroup: null
       config:
         envoyGateway:
           provider:

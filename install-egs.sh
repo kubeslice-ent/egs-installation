@@ -81,7 +81,9 @@ PROJECT_NAME="avesha"
 # Worker endpoint overrides (array, matches order of --worker-kubeconfig)
 WORKER_ENDPOINTS=()
 
-# Worker chart OpenShift mode (global.profile.openshift): true only when --worker-openshift is given
+# OpenShift settings, applied only when --worker-openshift is given (the config template targets
+# every Kubernetes): worker chart OpenShift mode plus privileged NSM/SPIRE, and OpenShift-safe
+# Prometheus and Envoy Gateway values on the OpenShift clusters
 WORKER_OPENSHIFT="false"
 
 # Behavior flags
@@ -455,8 +457,11 @@ Advanced Override Options:
   --controller-endpoint URL  Override the auto-detected controller cluster API endpoint (useful for Rancher or custom API server URLs)
   --worker-endpoint URL      Override the auto-detected worker cluster API endpoint (can be specified multiple times, matches order of --worker-kubeconfig)
   --ui-service-type TYPE     Set UI proxy service type: LoadBalancer, NodePort, or ClusterIP (default: LoadBalancer)
-  --worker-openshift         Install workers in OpenShift mode (global.profile.openshift=true: SCC bindings +
-                             PROFILE_OPENSHIFT for the NSM webhook). Without it, workers use non-OpenShift mode (false)
+  --worker-openshift         Install for OpenShift worker clusters: worker chart OpenShift mode
+                             (global.profile.openshift=true: SCC bindings + PROFILE_OPENSHIFT for the NSM
+                             webhook), privileged NSM and SPIRE (spire-server as root), and on the OpenShift
+                             clusters node-exporter on port 9101, no prometheus-operator admission webhooks/TLS
+                             and Envoy Gateway UID/GID left to the SCC. Without it, none of these are set
 
 Worker Registration Mode:
   --register-worker          Register a worker cluster with controller (standalone mode)
@@ -2026,12 +2031,64 @@ if [ "$REGISTER_WORKER" = "true" ]; then
     fi
 fi
 
+# --worker-openshift: the rest of the OpenShift settings. The config template leaves them out
+# because it serves every Kubernetes distribution.
+if [ "$WORKER_OPENSHIFT" = "true" ]; then
+    # Worker chart: NSM and SPIRE need privileged containers (spire-server as root) to reach the
+    # SPIRE sockets on the node hostPath with SELinux enforcing.
+    WORKER_COUNT=$(yq eval '.kubeslice_worker_egs | length' egs-installer-config.yaml)
+    for ((i=0; i<WORKER_COUNT; i++)); do
+        yq eval "
+          .kubeslice_worker_egs[$i].inline_values.nsm.nsmgr.containerSecurityContext.privileged = true |
+          .kubeslice_worker_egs[$i].inline_values.nsm.\"admission-webhook\".admissionWebhook.containerSecurityContext.privileged = true |
+          .kubeslice_worker_egs[$i].inline_values.nsm.spire.\"spire-server\".securityContext.privileged = true |
+          .kubeslice_worker_egs[$i].inline_values.nsm.spire.\"spire-server\".securityContext.runAsUser = 0
+        " -i egs-installer-config.yaml
+    done
+
+    # Prometheus and Envoy Gateway, on the OpenShift clusters only: the worker clusters, and the
+    # controller cluster when it is the same cluster (single-cluster mode) or runs OpenShift too.
+    OPENSHIFT_APPS_SCOPE="workers"
+    if [ "$MULTI_CLUSTER" != "true" ]; then
+        OPENSHIFT_APPS_SCOPE="all"
+    elif kubectl --kubeconfig "$CONTROLLER_KUBECONFIG" ${CONTROLLER_CONTEXT:+--context "$CONTROLLER_CONTEXT"} \
+            --request-timeout=20s api-resources --api-group=security.openshift.io -o name 2>/dev/null \
+            | grep -q '^securitycontextconstraints'; then
+        OPENSHIFT_APPS_SCOPE="all"
+        print_info "Controller cluster runs OpenShift: its Prometheus and Envoy Gateway get the OpenShift settings too"
+    fi
+    # node-exporter on 9101 (OpenShift's own node-exporter holds 9100) and on control-plane nodes;
+    # no prometheus-operator admission webhooks/TLS (their cert job hardcodes runAsUser 2000, which
+    # the SCC rejects); Envoy Gateway UID/GID left to the SCC.
+    OS_SCOPE="$OPENSHIFT_APPS_SCOPE" yq eval '
+      (.additional_apps[] | select(.name == "prometheus" and (strenv(OS_SCOPE) == "all" or .use_global_kubeconfig == false)) | .inline_values) |= (
+        ."prometheus-node-exporter".service.port = 9101 |
+        ."prometheus-node-exporter".service.targetPort = 9101 |
+        ."prometheus-node-exporter".tolerations = [{"operator": "Exists"}] |
+        .prometheusOperator.admissionWebhooks.enabled = false |
+        .prometheusOperator.admissionWebhooks.patch.enabled = false |
+        .prometheusOperator.tls.enabled = false
+      ) |
+      (.additional_apps[] | select(.name == "envoy-gateway" and (strenv(OS_SCOPE) == "all" or .use_global_kubeconfig == false)) | .inline_values) |= (
+        .deployment.envoyGateway.securityContext.runAsUser = null |
+        .deployment.envoyGateway.securityContext.runAsGroup = null |
+        .certgen.job.securityContext.runAsUser = null |
+        .certgen.job.securityContext.runAsGroup = null
+      )
+    ' -i egs-installer-config.yaml
+    if [ "$OPENSHIFT_APPS_SCOPE" = "all" ]; then
+        print_info "OpenShift settings applied: worker NSM/SPIRE, Prometheus and Envoy Gateway"
+    else
+        print_info "OpenShift settings applied: worker NSM/SPIRE, and Prometheus and Envoy Gateway on the worker clusters"
+    fi
+fi
+
 fi  # end: if [ "$CONFIG_PRESERVED" != "true" ] (config generation block 2)
 
 if [ "$CONFIG_PRESERVED" = "true" ]; then
     print_success "Using preserved configuration: $ORIGINAL_DIR/egs-installer-config.yaml"
     if [ "$WORKER_OPENSHIFT" = "true" ]; then
-        print_warning "--worker-openshift ignored with --preserve-config; set kubeslice_worker_egs[].inline_values.global.profile.openshift in the config instead"
+        print_warning "--worker-openshift ignored with --preserve-config; in the config, set kubeslice_worker_egs[].inline_values.global.profile.openshift to true and uncomment the OpenShift blocks (worker nsm, prometheus, envoy-gateway)"
     fi
 else
     print_success "Configuration updated successfully!"

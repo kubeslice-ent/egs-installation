@@ -373,7 +373,12 @@ kubeslice_worker_egs:
     verify_install_timeout: 60
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L231-L324)** for complete example.
+> **OpenShift:** the config template is the same for every Kubernetes distribution. On OpenShift,
+> set `global.profile.openshift: true` on each worker and uncomment the OpenShift blocks in
+> `egs-installer-config.yaml` (worker `nsm`, `prometheus`, `envoy-gateway`).
+> `install-egs.sh --worker-openshift` does this for you.
+
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L231-L326)** for complete example.
 
 ---
 
@@ -485,7 +490,7 @@ additional_apps:
     verify_install: false
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L346-L486)** for complete additional_apps configuration.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L348-L490)** for complete additional_apps configuration.
 
 ⚠️ **Multi-Cluster Note:** For multi-cluster setups, you need additional entries for each worker cluster with their specific `kubeconfig` and `kubecontext`. See **[Multi-Cluster Example](multi-cluster-example.yaml)**.
 
@@ -547,7 +552,7 @@ commands:
       kubectl get nodes -o json | jq -r '.items[] | select(.status.capacity["nvidia.com/gpu"] != null) | .metadata.name' | xargs -I {} kubectl label nodes {} gke-no-default-nvidia-gpu-device-plugin=true cloud.google.com/gke-accelerator=true --overwrite || true
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L488-L558)** for complete manifests and commands configuration.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L492-L564)** for complete manifests and commands configuration.
 
 ---
 
