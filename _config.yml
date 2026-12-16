@@ -41,3 +41,13 @@ exclude:
 include:
   - docs/
   - _layouts/
+
+# Home page: README.md is the site index (index.md removed), so its relative
+# .md links are converted to .html at build time, like every other page.
+defaults:
+  - scope:
+      path: "README.md"
+    values:
+      layout: home
+      title: "EGS Installer Script"
+      permalink: /
