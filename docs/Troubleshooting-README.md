@@ -725,11 +725,11 @@ curl -fsSL https://repo.egs.avesha.io/egs-troubleshoot.sh | bash -s -- \
 
 | Document | Description |
 |----------|-------------|
-| [Quick Install Guide](Quick-Install-README.html) | Single-command EGS installer |
-| [Configuration Reference](Configuration-README.html) | Config-based installer reference |
-| [EGS License Setup](EGS-License-Setup.html) | License configuration guide |
-| [Controller Prerequisites](EGS-Controller-Prerequisites.html) | Controller cluster requirements |
-| [Worker Prerequisites](EGS-Worker-Prerequisites.html) | Worker cluster requirements |
+| [Quick Install Guide](Quick-Install-README.md) | Single-command EGS installer |
+| [Configuration Reference](Configuration-README.md) | Config-based installer reference |
+| [EGS License Setup](EGS-License-Setup.md) | License configuration guide |
+| [Controller Prerequisites](EGS-Controller-Prerequisites.md) | Controller cluster requirements |
+| [Worker Prerequisites](EGS-Worker-Prerequisites.md) | Worker cluster requirements |
 
 ---
 

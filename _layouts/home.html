@@ -1,6 +1,32 @@
 ---
 layout: default
 ---
+{% comment %}
+Home page: README.md rendered as the site index (GitHub Pages readme-index).
+README links stay .md so they work on GitHub; the site build turns them into .html.
+{% endcomment -%}
+<style>
+/* Hide navigation links but keep title */
+.site-nav, 
+.trigger,
+.page-link,
+nav ul,
+nav li,
+.site-footer { 
+  display: none !important; 
+}
+
+/* Style the header title */
+.site-header {
+  border-bottom: 1px solid #e8e8e8 !important;
+  padding: 15px 0 !important;
+}
+
+.site-title {
+  font-size: 26px !important;
+  font-weight: 600 !important;
+  color: #333 !important;
+}
+</style>
 
 {{ content }}
-
