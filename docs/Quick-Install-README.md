@@ -30,6 +30,7 @@ The EGS Quick Installer provides a **one-command installation** experience for E
 2. **kubectl**: Configured and connected to your cluster
 3. **EGS License**: Valid license file (`egs-license.yaml` in current directory) - **Only required when installing Controller. Not required for UI, Worker, or prerequisites (PostgreSQL, Prometheus, GPU Operator).** In multi-cluster mode, the license is automatically applied to the controller cluster.
 4. **Required Tools**: `yq` (v4.44.2+), `helm` (v3.15.0+), `kubectl` (v1.23.6+), `jq` (v1.6+), `git`
+5. **Not on OpenShift?** Set the workload endpoint values (`aiops.predictorIngressDomain`, `aiops.predictorAuthUrl`, `kubeslice.apigw.workloadEndpointDomain`) yourself. The installer reads them from the cluster on OpenShift only: see [Workload Endpoint Settings](#workload-endpoint-settings-openshift).
    - The installer checks these **up front and aborts before downloading anything** if `git`, `kubectl`, `yq`, or `jq` is missing.
    - Reliable `yq` install (avoids snap's `/tmp` confinement): `curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq`
 
@@ -1117,6 +1118,14 @@ at the start of the run and in the end summary. On other Kubernetes these values
 run with `--generate-config`, set them in the generated file, then run again without the flag. The
 endpoint ingress, its certificate and the auth route are set up separately: see
 [Workload Endpoints and Service Profiles](Workload-Endpoints-and-Service-Profiles.md).
+
+> ⚠️ **Not OpenShift (EKS, GKE, AKS, on-prem and others): set these values yourself.** The installer
+> cannot read them there, so the shipped placeholders (`inference.example.com` and
+> `https://egs-auth.example.com/validate`) are installed as they are, and workload endpoints do not
+> work until real values are set: their URLs use the placeholder domain and every request fails
+> authentication. Run with `--generate-config`, set `aiops.predictorIngressDomain` and
+> `aiops.predictorAuthUrl` on every worker and `kubeslice.apigw.workloadEndpointDomain` in the UI
+> section, then run again without the flag.
 
 ### GPU Nodes Detection
 
