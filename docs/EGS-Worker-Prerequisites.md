@@ -806,8 +806,8 @@ prometheus:
 - [NVIDIA GPU Operator Troubleshooting](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/troubleshooting.html)
 - [Kube-Prometheus-Stack Documentation](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack)
 - [DCGM Exporter Metrics Reference](https://github.com/NVIDIA/dcgm-exporter)
-- [EGS Worker Values Reference](charts/kubeslice-worker-egs/values.yaml)
-- [GPU Operator Values Reference](charts/gpu-operator/values.yaml)
+- [EGS Worker Values Reference](https://github.com/kubeslice-ent/egs-installation/blob/main/charts/kubeslice-worker-egs/values.yaml)
+- [GPU Operator Values Reference](https://github.com/kubeslice-ent/egs-installation/blob/main/charts/gpu-operator/values.yaml)
 - [EGS Installer Configuration Template](../egs-installer-config.yaml)
 
 ## Support
