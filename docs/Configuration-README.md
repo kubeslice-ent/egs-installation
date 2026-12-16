@@ -658,6 +658,34 @@ This section provides detailed explanations of all configuration fields availabl
 | `skip_on_verify_fail`       | Skip further steps or exit if the worker verification fails.                                            | `false`                                                                                                     |
 | `enable_troubleshoot`       | Enable troubleshooting mode for additional logs and checks.                                              | `false`                                                                                                     |
 
+### Workload Endpoint, AI Gateway and Model Router Values
+
+These are Helm values under `inline_values` of the section named in the first column. They are used
+by workload endpoints (the URL and API key of a deployed workload), AI gateways and service profiles.
+Setup of the endpoint ingress, certificate and auth route is described in
+[Workload Endpoints and Service Profiles](Workload-Endpoints-and-Service-Profiles.md).
+
+On OpenShift the installer fills in the first three values, and the CA values when a ConfigMap named
+`egs-endpoint-ca` exists in the controller namespace. It does so only for a value that is empty or
+still the shipped placeholder; a value you set is never changed.
+
+| **Section** | **Value** | **Description** | **Default/Example** |
+|-------------|-----------|-----------------|---------------------|
+| `kubeslice_worker_egs[]` | `aiops.predictorIngressDomain` | Base domain of the workload endpoints of that worker cluster. Every endpoint is `<id>.<domain>`. | `"inference.example.com"` (placeholder) |
+| `kubeslice_worker_egs[]` | `aiops.predictorAuthUrl` | URL the endpoint ingress calls to check an API key: the inference auth server on the controller cluster, path `/validate`. | `"https://egs-auth.example.com/validate"` (placeholder) |
+| `kubeslice_ui_egs` | `kubeslice.apigw.workloadEndpointDomain` | Domain the URLs of AI gateways are composed with. Must equal `aiops.predictorIngressDomain` of the worker cluster the gateways run on. | `"inference.example.com"` (placeholder) |
+| `kubeslice_ui_egs` | `kubeslice.apigw.vllmRouter.endpointCAConfigMap`, `endpointCAKey` | ConfigMap in the controller namespace, and the key in it, holding the CA of the endpoint certificates. Needed with a private CA: the api-gw asks each model router how many sites are ready. | `""`, `""` (key defaults to `ca.crt`) |
+| `kubeslice_controller_egs` | `egs.gprManager.endpointCAConfigMap` | The same CA for gpr-manager, which registers a model with an AI gateway over the gateway's HTTPS URL. | `""` |
+| `kubeslice_ui_egs` | `kubeslice.apigw.vllmRouter.chart`, `chartVersion`, `repoUrl` | Helm chart of the model router. Set them to use a mirror. | `vllm/vllm-stack`, `0.1.14`, `https://vllm-project.github.io/production-stack` |
+| `kubeslice_ui_egs` | `kubeslice.apigw.vllmRouter.imageRepository`, `imageTag` | Image of the model router. The default is `lmcache/lmstack-router` v0.1.14 with request failover (a request that cannot reach one replica is retried on another). Applies to models deployed after the change. | `harbor.saas1.smart-scaler.io/smartscaler/egs-ai-gateway-poc`, `lmstack-router-v0.1.14-egs-failover1-202612140829` |
+| `kubeslice_ui_egs` | `kubeslice.apigw.aiGateway.chart`, `chartVersion` | Helm chart of the AI gateway (LiteLLM). Set them to use a mirror. | `oci://ghcr.io/berriai/litellm-helm`, `1.106.6` |
+| `kubeslice_ui_egs` | `kubeslice.apigw.aiGateway.imageRepository`, `imageTag` | LiteLLM image for the gateway and its migrations Job. | The chart's image and app version |
+| `kubeslice_ui_egs` | `kubeslice.apigw.aiGateway.replicas` | LiteLLM proxy replicas per gateway. | `1` |
+| `kubeslice_ui_egs` | `kubeslice.apigw.aiGateway.resources` | Resources of the LiteLLM proxy. | Requests 250m CPU and 768Mi, memory limit 2Gi |
+| `kubeslice_ui_egs` | `kubeslice.apigw.aiGateway.trustedCallerSAs` | ServiceAccounts whose caller headers the api-gw trusts, comma-separated. | `kubeslice-rbac-rw-admin` |
+
+The values left empty in `egs-installer-config.yaml` use the default shown here.
+
 ### Additional Applications Configuration (`additional_apps`)
 
 | **Subfield**                | **Description**                                                                                         | **Default/Example**                                                             |

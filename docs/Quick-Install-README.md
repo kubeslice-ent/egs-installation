@@ -30,6 +30,7 @@ The EGS Quick Installer provides a **one-command installation** experience for E
 2. **kubectl**: Configured and connected to your cluster
 3. **EGS License**: Valid license file (`egs-license.yaml` in current directory) - **Only required when installing Controller. Not required for UI, Worker, or prerequisites (PostgreSQL, Prometheus, GPU Operator).** In multi-cluster mode, the license is automatically applied to the controller cluster.
 4. **Required Tools**: `yq` (v4.44.2+), `helm` (v3.15.0+), `kubectl` (v1.23.6+), `jq` (v1.6+), `git`
+5. **Not on OpenShift?** Set the workload endpoint values (`aiops.predictorIngressDomain`, `aiops.predictorAuthUrl`, `kubeslice.apigw.workloadEndpointDomain`) yourself. The installer reads them from the cluster on OpenShift only: see [Workload Endpoint Settings](#workload-endpoint-settings-openshift).
    - The installer checks these **up front and aborts before downloading anything** if `git`, `kubectl`, `yq`, or `jq` is missing.
    - Reliable `yq` install (avoids snap's `/tmp` confinement): `curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq`
 
@@ -66,6 +67,8 @@ curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash
 
 Use `--generate-config` (alias `--dry-run`) to generate `egs-installer-config.yaml` and **stop before touching the cluster**. Review it, then re-run the same command without `--generate-config` to install.
 
+> ⚠️ **Edited the generated file? Add `--preserve-config` to the second run.** Without it the installer generates the config again from the template, so your edits are replaced (the edited file is only kept as `egs-installer-config.yaml.bak.<time>`).
+
 ```bash
 # Generate and review the config WITHOUT installing anything
 curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
@@ -75,6 +78,7 @@ curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
   --generate-config
 
 cat egs-installer-config.yaml     # review, then re-run WITHOUT --generate-config to install
+                                  # (add --preserve-config if you edited the file)
 ```
 
 ---
@@ -540,6 +544,7 @@ These flags make the installer safer to run repeatedly and easier to review befo
 | `--preserve-config` | Reuse an existing `egs-installer-config.yaml` as-is instead of regenerating it, so manual edits survive a re-run. | Off |
 | `--skip-dependency-check` | Bypass the helm/deployment-based PostgreSQL/Controller/UI prerequisite detection (for dependencies running under non-standard release names). | Off |
 | `--local-repo PATH` | Use a local `egs-installation` checkout instead of cloning from GitHub (air-gapped, pinned-version, or pre-merge `release-*` branch testing). See [Using a Local Checkout](#using-a-local-checkout---local-repo) for examples. | Clone from GitHub |
+| `--branch NAME` | Clone this branch of `egs-installation` instead of `main` (e.g. `release-billings`). Fails if the branch cannot be cloned; never falls back to `main`. Ignored with `--local-repo`. Fetch `install-egs.sh` from the same branch: see [Example D](#example-d--install-straight-from-a-branch---branch). | `main` |
 
 > ✅ **Safe by default:** The installer performs a single up-front tool check and **aborts before any download** if `git`, `kubectl`, `yq`, or `jq` is missing. On any early exit a cleanup trap removes temporary files and restores your original `kubectl` context, so the cluster is never left half-switched. When a config is regenerated, the previous one is backed up to `egs-installer-config.yaml.bak.<timestamp>`.
 
@@ -594,6 +599,7 @@ curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
   --generate-config
 
 # ============ STEP 3: Install for real (re-run WITHOUT --generate-config) ============
+# (add --preserve-config if you edited egs-installer-config.yaml after STEP 2)
 curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
   --local-repo "$LOCAL_REPO" \
   --kubeconfig "$KUBECONFIG_PATH" \
@@ -634,6 +640,22 @@ git checkout release-v1.17.2
 curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
   --local-repo /home/user/egs-installation \
   --kubeconfig ~/.kube/config \
+  --generate-config
+```
+
+#### Example D — Install straight from a branch (`--branch`)
+
+No checkout needed. `repo.egs.avesha.io` serves `install-egs.sh` from `main`, so take the script
+from the branch you install (raw.githubusercontent.com serves any branch), and pass the same branch
+to `--branch` so the charts and `egs-installer.sh` come from it too.
+
+```bash
+export BRANCH="release-billings"
+
+curl -fsSL "https://raw.githubusercontent.com/kubeslice-ent/egs-installation/$BRANCH/install-egs.sh" | bash -s -- \
+  --branch "$BRANCH" \
+  --kubeconfig ~/.kube/config \
+  --license-file egs-license.yaml \
   --generate-config
 ```
 
@@ -688,7 +710,7 @@ curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
 
 | Option | Description | Default | Required |
 |--------|-------------|---------|----------|
-| `--controller-kubeconfig PATH` | Path to controller cluster kubeconfig | - | Yes (multi-cluster mode) |
+| `--controller-kubeconfig PATH` | Path to controller cluster kubeconfig. Without `--worker-kubeconfig` (e.g. a controller-only `--skip-worker` run) it is used like `--kubeconfig` | - | Yes (multi-cluster mode) |
 | `--controller-context NAME` | Controller cluster context | Auto-detected | No |
 | `--worker-kubeconfig PATH` | Path to worker cluster kubeconfig (can be specified multiple times) | - | Yes (multi-cluster mode) |
 | `--worker-context NAME` | Worker cluster context (can be specified multiple times, matches order of --worker-kubeconfig) | Auto-detected | No |
@@ -720,6 +742,7 @@ curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
 | `--controller-endpoint URL` | Override the controller API endpoint that gets **embedded in each worker onboarding secret** (`controllerEndpoint`). Required when the controller kubeconfig server is `127.0.0.1`/`localhost` (single-node K3s/kubeadm) and workers run in another network; also useful for Rancher or custom API server URLs. See [Multi-Cluster Network Requirements](#-multi-cluster-network-requirements). | Auto-detected from kubeconfig | No |
 | `--worker-endpoint URL` | Override the auto-detected worker cluster API endpoint (can be specified multiple times, matches order of `--worker-kubeconfig`) | Auto-detected from kubeconfig | No |
 | `--ui-service-type TYPE` | Set UI proxy service type: `LoadBalancer`, `NodePort`, or `ClusterIP`. **The generated config ships `NodePort` by default** (verified on K3s/bare-metal); pass this flag to override (e.g. `LoadBalancer` on clusters with a cloud LB controller). Invalid values are rejected. | `NodePort` (from config template) | No |
+| `--worker-openshift` | Install for OpenShift worker clusters. In the generated config it sets: worker chart OpenShift mode (`kubeslice_worker_egs[].inline_values.global.profile.openshift: true`: `anyuid`/`privileged` SCC bindings for the `spire` and `kubeslice-system` service accounts, `PROFILE_OPENSHIFT` for the NSM webhook); privileged NSM (`nsmgr`, admission webhook) and SPIRE server (as root); and, on the OpenShift clusters, node-exporter on port 9101 (OpenShift's own uses 9100), no prometheus-operator admission webhooks/TLS, and Envoy Gateway UID/GID left to the SCC. The OpenShift clusters are the worker clusters, plus the controller cluster in single-cluster mode or when it runs OpenShift (detected). **Without this flag none of these are set**: the config template is the same for every Kubernetes distribution. **It applies to every worker cluster: mixed OpenShift and non-OpenShift workers are not supported.** Ignored with `--preserve-config`: set them in the config instead (commented OpenShift blocks in `egs-installer-config.yaml`). | Off | Required on OpenShift |
 
 ---
 
@@ -1107,6 +1130,27 @@ The generated `egs-installer-config.yaml` provisions these service types (verifi
 
 The script automatically detects and configures:
 
+### Workload Endpoint Settings (OpenShift)
+
+The endpoint domain of every worker, the inference auth URL and the domain used for AI gateway URLs
+are read from the clusters and written into the generated `egs-installer-config.yaml`. The installer
+prints the values it used, and lists what is still to do (a missing wildcard route, the auth route)
+at the start of the run and in the end summary. On other Kubernetes these values are not detected:
+run with `--generate-config`, set them in the generated file, then run again with `--preserve-config`
+instead of `--generate-config` (without it the config is generated again and the values are lost). The
+endpoint ingress, its certificate and the auth route are set up separately: see
+[Workload Endpoints and Service Profiles](Workload-Endpoints-and-Service-Profiles.md).
+
+> ⚠️ **Not OpenShift (EKS, GKE, AKS, on-prem and others): set these values yourself.** The installer
+> cannot read them there, so the shipped placeholders (`inference.example.com` and
+> `https://egs-auth.example.com/validate`) are installed as they are, and workload endpoints do not
+> work until real values are set: their URLs use the placeholder domain and every request fails
+> authentication. Run with `--generate-config`, set `aiops.predictorIngressDomain` and
+> `aiops.predictorAuthUrl` on every worker and `kubeslice.apigw.workloadEndpointDomain` in the UI
+> section, then run the same command again with `--preserve-config` instead of `--generate-config`.
+> Without `--preserve-config` the config is generated again from the template and your values are
+> lost (the edited file is only kept as a `.bak` copy).
+
 ### GPU Nodes Detection
 
 ```bash
@@ -1459,6 +1503,7 @@ The `--register-worker` feature allows you to register a worker cluster with an 
 - `--controller-endpoint URL`: Override the controller API endpoint embedded in the worker onboarding secret (`controllerEndpoint`) — set this to a routable address when the controller kubeconfig uses `127.0.0.1`/`localhost` and the worker is in another network; also useful for Rancher. **Note:** this flag is only applied when the **Controller is installed/upgraded** (it writes `kubeslice.controller.endpoint` into the controller's Helm values). In **`--register-worker`‑only** mode the controller already exists, so this flag has **no effect** — the `controllerEndpoint` minted into new worker secrets comes from the controller's existing advertised endpoint. To change it, re-run the installer against the controller with `--controller-endpoint`.
 - `--worker-endpoint URL`: Override the auto-detected worker API endpoint (can be specified multiple times)
 - `--ui-service-type TYPE`: Set UI proxy service type (`LoadBalancer`, `NodePort`, or `ClusterIP`)
+- `--worker-openshift`: Install for OpenShift worker clusters: worker OpenShift mode (`global.profile.openshift: true`), privileged NSM and SPIRE, and OpenShift-safe Prometheus and Envoy Gateway values on the OpenShift clusters. Without it, none of these are set. It applies to every worker: mixed OpenShift and non-OpenShift workers are not supported
 - `--skip-worker`: Skip worker installation (even if `--worker-kubeconfig` is provided)
 
 ### Linode Cluster Handling

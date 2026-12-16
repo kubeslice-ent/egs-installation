@@ -47,6 +47,10 @@ The EGS Controller requires several components to be properly configured before 
 - PV provisioner support in the underlying infrastructure
 - Access to container registry with EGS images
 - Proper RBAC permissions for monitoring and database operations
+- For workload endpoints, AI gateways and service profiles: the inference auth server
+  (`egs-inference-auth-server`) reachable from every worker cluster, and, with a private CA on the
+  endpoint certificates, that CA in a ConfigMap. See
+  [Workload Endpoints and Service Profiles](Workload-Endpoints-and-Service-Profiles.md), steps 2 and 3
 
 ## EGS Installer Configuration
 
@@ -621,6 +625,6 @@ kubectl port-forward svc/prometheus-grafana 3000:80 -n egs-monitoring
 
 - [Kube-Prometheus-Stack Documentation](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack)
 - [PostgreSQL Helm Chart Documentation](https://github.com/bitnami/charts/tree/main/bitnami/postgresql)
-- [EGS Controller Values Reference](charts/kubeslice-controller-egs/values.yaml)
+- [EGS Controller Values Reference](https://github.com/kubeslice-ent/egs-installation/blob/main/charts/kubeslice-controller-egs/values.yaml)
 - [Prometheus Operator Documentation](https://prometheus-operator.dev/)
 

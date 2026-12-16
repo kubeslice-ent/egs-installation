@@ -81,6 +81,11 @@ PROJECT_NAME="avesha"
 # Worker endpoint overrides (array, matches order of --worker-kubeconfig)
 WORKER_ENDPOINTS=()
 
+# OpenShift settings, applied only when --worker-openshift is given (the config template targets
+# every Kubernetes): worker chart OpenShift mode plus privileged NSM/SPIRE, and OpenShift-safe
+# Prometheus and Envoy Gateway values on the OpenShift clusters
+WORKER_OPENSHIFT="false"
+
 # Behavior flags
 GENERATE_CONFIG_ONLY="false"   # --generate-config / --dry-run: build config then exit (no install)
 PRESERVE_CONFIG="false"        # --preserve-config: reuse an existing egs-installer-config.yaml as-is
@@ -90,6 +95,7 @@ LOCAL_REPO=""                  # --local-repo PATH: use a local installer checko
 # GitHub repository details
 EGS_REPO="https://github.com/kubeslice-ent/egs-installation.git"
 EGS_BRANCH="main"
+EGS_BRANCH_SET="false"         # --branch NAME: install from that branch, with no fallback to main
 
 # Function to print colored messages
 print_info() {
@@ -155,7 +161,10 @@ backup_existing_config() {
 # Overwrite the working-directory config from the repo template, backing up any existing one first.
 install_repo_config() {
     backup_existing_config
-    cp "$REPO_SRC/egs-installer-config.yaml" "$ORIGINAL_DIR/egs-installer-config.yaml"
+    # In-place run (--local-repo .): the repo template already is the working config
+    if [ "$SAME_DIR" != "true" ]; then
+        cp "$REPO_SRC/egs-installer-config.yaml" "$ORIGINAL_DIR/egs-installer-config.yaml"
+    fi
 }
 
 # Detect whether a component is already present in the cluster.
@@ -406,6 +415,8 @@ Behavior Flags:
   --preserve-config          Reuse an existing egs-installer-config.yaml as-is (do not regenerate/overwrite)
   --skip-dependency-check    Bypass helm-based prerequisite detection (PostgreSQL/Controller/UI checks)
   --local-repo PATH          Use a local egs-installation checkout instead of cloning from GitHub
+  --branch NAME              Branch of egs-installation to clone (default: main), e.g. release-billings.
+                             Fails if the branch cannot be cloned. Ignored with --local-repo
 
 Common Skip Flags (works for both single & multi-cluster):
   --skip-postgresql          Skip PostgreSQL installation (controller only - PostgreSQL is never on workers)
@@ -434,7 +445,8 @@ Multi-Cluster Mode Skip Flags (use these when installing on MULTIPLE clusters):
         instead of --skip-prometheus and --skip-gpu-operator
 
 Multi-Cluster Mode (Auto-detected):
-  --controller-kubeconfig PATH  Path to controller cluster kubeconfig (auto-detects multi-cluster when used with --worker-kubeconfig)
+  --controller-kubeconfig PATH  Path to controller cluster kubeconfig (auto-detects multi-cluster when used with --worker-kubeconfig;
+                                without --worker-kubeconfig, e.g. a controller-only --skip-worker run, it is used like --kubeconfig)
   --controller-context NAME     Controller cluster context (optional)
   --worker-kubeconfig PATH      Path to worker cluster kubeconfig (can be specified multiple times for multiple workers)
   --worker-context NAME         Worker cluster context (optional, can be specified multiple times, matches order of --worker-kubeconfig)
@@ -448,6 +460,12 @@ Advanced Override Options:
   --controller-endpoint URL  Override the auto-detected controller cluster API endpoint (useful for Rancher or custom API server URLs)
   --worker-endpoint URL      Override the auto-detected worker cluster API endpoint (can be specified multiple times, matches order of --worker-kubeconfig)
   --ui-service-type TYPE     Set UI proxy service type: LoadBalancer, NodePort, or ClusterIP (default: LoadBalancer)
+  --worker-openshift         Install for OpenShift worker clusters: worker chart OpenShift mode
+                             (global.profile.openshift=true: SCC bindings + PROFILE_OPENSHIFT for the NSM
+                             webhook), privileged NSM and SPIRE (spire-server as root), and on the OpenShift
+                             clusters node-exporter on port 9101, no prometheus-operator admission webhooks/TLS
+                             and Envoy Gateway UID/GID left to the SCC. Without it, none of these are set.
+                             Applies to every worker: mixed OpenShift and non-OpenShift workers are not supported
 
 Worker Registration Mode:
   --register-worker          Register a worker cluster with controller (standalone mode)
@@ -691,6 +709,15 @@ while [[ $# -gt 0 ]]; do
             LOCAL_REPO="$2"
             shift 2
             ;;
+        --branch)
+            if [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+                print_error "--branch needs a branch name, e.g. --branch release-billings"
+                exit 1
+            fi
+            EGS_BRANCH="$2"
+            EGS_BRANCH_SET="true"
+            shift 2
+            ;;
         --telemetry-endpoint)
             TELEMETRY_ENDPOINT="$2"
             shift 2
@@ -722,6 +749,10 @@ while [[ $# -gt 0 ]]; do
         --ui-service-type)
             UI_SERVICE_TYPE="$2"
             shift 2
+            ;;
+        --worker-openshift)
+            WORKER_OPENSHIFT="true"
+            shift
             ;;
         --help|-h)
             show_help
@@ -822,6 +853,27 @@ if [ "$MULTI_CLUSTER" = "true" ]; then
     # For multi-cluster, we'll use component-specific kubeconfigs later
     CURRENT_CONTEXT="multi-cluster"
 else
+    # Controller-only run (--controller-kubeconfig without --worker-kubeconfig) is single-cluster mode:
+    # target that kubeconfig instead of silently falling back to $KUBECONFIG / ~/.kube/config
+    if [ -n "$CONTROLLER_KUBECONFIG" ]; then
+        if [ ! -f "$CONTROLLER_KUBECONFIG" ]; then
+            print_error "❌ ERROR: Controller kubeconfig file not found: $CONTROLLER_KUBECONFIG"
+            exit 1
+        fi
+        if [ -n "$KUBECONFIG_PATH" ] && [ "$(realpath "$KUBECONFIG_PATH" 2>/dev/null)" != "$(realpath "$CONTROLLER_KUBECONFIG")" ]; then
+            print_error "❌ ERROR: --kubeconfig and --controller-kubeconfig point to different files. Pass only one of them."
+            exit 1
+        fi
+        if [ -n "$CONTROLLER_CONTEXT" ] && [ -n "$KUBE_CONTEXT" ] && [ "$KUBE_CONTEXT" != "$CONTROLLER_CONTEXT" ]; then
+            print_error "❌ ERROR: --context and --controller-context differ. Pass only one of them."
+            exit 1
+        fi
+        KUBECONFIG_PATH="$CONTROLLER_KUBECONFIG"
+        if [ -n "$CONTROLLER_CONTEXT" ]; then
+            KUBE_CONTEXT="$CONTROLLER_CONTEXT"
+        fi
+    fi
+
     # Single-cluster mode: Set kubeconfig if provided
     if [ -n "$KUBECONFIG_PATH" ]; then
         export KUBECONFIG="$KUBECONFIG_PATH"
@@ -909,11 +961,19 @@ if [ -n "$LOCAL_REPO" ]; then
     fi
     REPO_SRC="$(cd "$LOCAL_REPO" && pwd)"
     print_success "Using local EGS installer checkout: $REPO_SRC"
+    if [ "$EGS_BRANCH_SET" = "true" ]; then
+        print_warning "--branch $EGS_BRANCH ignored with --local-repo: the checkout is used as it is"
+    fi
 else
-    print_info "Downloading EGS installer..."
+    print_info "Downloading EGS installer (branch: $EGS_BRANCH)..."
     cd "$TEMP_DIR"
     if ! git clone --depth 1 --branch "$EGS_BRANCH" "$EGS_REPO" egs-installation 2>/dev/null; then
         print_error "Failed to download EGS installer from branch: $EGS_BRANCH"
+        if [ "$EGS_BRANCH_SET" = "true" ]; then
+            # An explicit --branch never falls back: installing main instead would be the wrong code.
+            print_info "Check the branch name: git ls-remote --heads $EGS_REPO"
+            exit 1
+        fi
         print_info "Trying main branch..."
         EGS_BRANCH="main"
         if ! git clone --depth 1 --branch "$EGS_BRANCH" "$EGS_REPO" egs-installation; then
@@ -926,16 +986,29 @@ else
     print_success "Downloaded EGS installer"
 fi
 
+# Running inside the checkout itself (--local-repo .): source and destination are the
+# same files, so the copies below (and in install_repo_config) must be skipped.
+SAME_DIR="false"
+if [ "$(cd "$REPO_SRC" && pwd -P)" = "$(cd "$ORIGINAL_DIR" && pwd -P)" ]; then
+    SAME_DIR="true"
+fi
+
 # Copy necessary files to original directory
-print_info "Setting up installation in current directory..."
-cp -r "$REPO_SRC/charts" "$ORIGINAL_DIR/" 2>/dev/null || {
-    print_error "Failed to copy charts directory"
-    exit 1
-}
-cp "$REPO_SRC/egs-installer.sh" "$ORIGINAL_DIR/"
-cp "$REPO_SRC/egs-install-prerequisites.sh" "$ORIGINAL_DIR/"
-cp "$REPO_SRC/egs-uninstall.sh" "$ORIGINAL_DIR/" 2>/dev/null || true
-cp "$REPO_SRC/fetch_egs_slice_token.sh" "$ORIGINAL_DIR/" 2>/dev/null || true
+if [ "$SAME_DIR" = "true" ]; then
+    print_info "Running inside the installer checkout - using its files in place"
+else
+    print_info "Setting up installation in current directory..."
+    # Remove charts left by a previous run so stale files (e.g. old CRDs) can't survive the copy.
+    rm -rf "$ORIGINAL_DIR/charts"
+    cp -r "$REPO_SRC/charts" "$ORIGINAL_DIR/" 2>/dev/null || {
+        print_error "Failed to copy charts directory"
+        exit 1
+    }
+    cp "$REPO_SRC/egs-installer.sh" "$ORIGINAL_DIR/"
+    cp "$REPO_SRC/egs-install-prerequisites.sh" "$ORIGINAL_DIR/"
+    cp "$REPO_SRC/egs-uninstall.sh" "$ORIGINAL_DIR/" 2>/dev/null || true
+    cp "$REPO_SRC/fetch_egs_slice_token.sh" "$ORIGINAL_DIR/" 2>/dev/null || true
+fi
 
 # Use egs-installer-config.yaml from repo as source of truth
 if [ ! -f "$REPO_SRC/egs-installer-config.yaml" ]; then
@@ -1642,6 +1715,12 @@ for ((i=0; i<WORKER_COUNT; i++)); do
     yq eval ".kubeslice_worker_egs[$i].inline_values.global.imageRegistry = \"$IMAGE_REGISTRY\"" -i egs-installer-config.yaml
 done
 
+# Set the worker chart's OpenShift mode (global.profile.openshift): true only with --worker-openshift
+for ((i=0; i<WORKER_COUNT; i++)); do
+    yq eval ".kubeslice_worker_egs[$i].inline_values.global.profile.openshift = $WORKER_OPENSHIFT" -i egs-installer-config.yaml
+done
+print_info "Worker OpenShift mode (global.profile.openshift): $WORKER_OPENSHIFT"
+
 # Override controller endpoint if provided (useful for Rancher or custom API server URLs)
 if [ -n "$CONTROLLER_ENDPOINT" ]; then
     print_info "Overriding controller endpoint with: $CONTROLLER_ENDPOINT"
@@ -1973,10 +2052,65 @@ if [ "$REGISTER_WORKER" = "true" ]; then
     fi
 fi
 
+# --worker-openshift: the rest of the OpenShift settings. The config template leaves them out
+# because it serves every Kubernetes distribution.
+if [ "$WORKER_OPENSHIFT" = "true" ]; then
+    # Worker chart: NSM and SPIRE need privileged containers (spire-server as root) to reach the
+    # SPIRE sockets on the node hostPath with SELinux enforcing.
+    WORKER_COUNT=$(yq eval '.kubeslice_worker_egs | length' egs-installer-config.yaml)
+    for ((i=0; i<WORKER_COUNT; i++)); do
+        yq eval "
+          .kubeslice_worker_egs[$i].inline_values.nsm.nsmgr.containerSecurityContext.privileged = true |
+          .kubeslice_worker_egs[$i].inline_values.nsm.\"admission-webhook\".admissionWebhook.containerSecurityContext.privileged = true |
+          .kubeslice_worker_egs[$i].inline_values.nsm.spire.\"spire-server\".securityContext.privileged = true |
+          .kubeslice_worker_egs[$i].inline_values.nsm.spire.\"spire-server\".securityContext.runAsUser = 0
+        " -i egs-installer-config.yaml
+    done
+
+    # Prometheus and Envoy Gateway, on the OpenShift clusters only: the worker clusters, and the
+    # controller cluster when it is the same cluster (single-cluster mode) or runs OpenShift too.
+    OPENSHIFT_APPS_SCOPE="workers"
+    if [ "$MULTI_CLUSTER" != "true" ]; then
+        OPENSHIFT_APPS_SCOPE="all"
+    elif kubectl --kubeconfig "$CONTROLLER_KUBECONFIG" ${CONTROLLER_CONTEXT:+--context "$CONTROLLER_CONTEXT"} \
+            --request-timeout=20s api-resources --api-group=security.openshift.io -o name 2>/dev/null \
+            | grep -q '^securitycontextconstraints'; then
+        OPENSHIFT_APPS_SCOPE="all"
+        print_info "Controller cluster runs OpenShift: its Prometheus and Envoy Gateway get the OpenShift settings too"
+    fi
+    # node-exporter on 9101 (OpenShift's own node-exporter holds 9100) and on control-plane nodes;
+    # no prometheus-operator admission webhooks/TLS (their cert job hardcodes runAsUser 2000, which
+    # the SCC rejects); Envoy Gateway UID/GID left to the SCC.
+    OS_SCOPE="$OPENSHIFT_APPS_SCOPE" yq eval '
+      (.additional_apps[] | select(.name == "prometheus" and (strenv(OS_SCOPE) == "all" or .use_global_kubeconfig == false)) | .inline_values) |= (
+        ."prometheus-node-exporter".service.port = 9101 |
+        ."prometheus-node-exporter".service.targetPort = 9101 |
+        ."prometheus-node-exporter".tolerations = [{"operator": "Exists"}] |
+        .prometheusOperator.admissionWebhooks.enabled = false |
+        .prometheusOperator.admissionWebhooks.patch.enabled = false |
+        .prometheusOperator.tls.enabled = false
+      ) |
+      (.additional_apps[] | select(.name == "envoy-gateway" and (strenv(OS_SCOPE) == "all" or .use_global_kubeconfig == false)) | .inline_values) |= (
+        .deployment.envoyGateway.securityContext.runAsUser = null |
+        .deployment.envoyGateway.securityContext.runAsGroup = null |
+        .certgen.job.securityContext.runAsUser = null |
+        .certgen.job.securityContext.runAsGroup = null
+      )
+    ' -i egs-installer-config.yaml
+    if [ "$OPENSHIFT_APPS_SCOPE" = "all" ]; then
+        print_info "OpenShift settings applied: worker NSM/SPIRE, Prometheus and Envoy Gateway"
+    else
+        print_info "OpenShift settings applied: worker NSM/SPIRE, and Prometheus and Envoy Gateway on the worker clusters"
+    fi
+fi
+
 fi  # end: if [ "$CONFIG_PRESERVED" != "true" ] (config generation block 2)
 
 if [ "$CONFIG_PRESERVED" = "true" ]; then
     print_success "Using preserved configuration: $ORIGINAL_DIR/egs-installer-config.yaml"
+    if [ "$WORKER_OPENSHIFT" = "true" ]; then
+        print_warning "--worker-openshift ignored with --preserve-config; in the config, set kubeslice_worker_egs[].inline_values.global.profile.openshift to true and uncomment the OpenShift blocks (worker nsm, prometheus, envoy-gateway)"
+    fi
 else
     print_success "Configuration updated successfully!"
 fi
@@ -2005,8 +2139,13 @@ if [ "$GENERATE_CONFIG_ONLY" = "true" ]; then
     INSTALL_COMPLETE="true"
     print_success "Config generation complete (--generate-config / --dry-run)."
     print_info "Review the generated config:   cat $ORIGINAL_DIR/egs-installer-config.yaml"
-    print_info "When ready, run the same command WITHOUT --generate-config,"
-    print_info "or run directly with the existing config:"
+    print_info "When ready, run the same command again without --generate-config:"
+    print_info "  - config not edited: as it is (the config is generated again, the same way)"
+    print_info "  - config edited: also add --preserve-config. Without it the config is generated again"
+    print_info "    and your edits are replaced (the edited file is only kept as egs-installer-config.yaml.bak.<time>)"
+    print_info "Or run the steps directly with the existing config. These do not apply the license, so on the"
+    print_info "controller cluster first run: kubectl create namespace kubeslice-controller and"
+    print_info "kubectl apply -f <license file> -n kubeslice-controller"
     print_info "  ./egs-install-prerequisites.sh --input-yaml egs-installer-config.yaml"
     print_info "  ./egs-installer.sh --input-yaml egs-installer-config.yaml"
     exit 0

@@ -31,6 +31,8 @@
 | **⚡ Quick Start 🧪 (Beta)** | [Quick Install Guide](docs/Quick-Install-README.md) | Single-command beta installer with all options |
 | **📋 Configuration** | [Configuration Reference](docs/Configuration-README.md) | Config-based installer detailed reference |
 | **🌐 Multi-Cluster** | [Multi-Cluster Example](multi-cluster-example.yaml) | Complete multi-cluster YAML example |
+| **🚪 Endpoints** | [EGS Upgrade and AI Gateway Runbook](docs/EGS-Upgrade-and-AI-Gateway-Runbook.md) | Upgrade an existing installation, then deploy and test an AI gateway and a model at two sites |
+| **🚪 Endpoints** | [Workload Endpoints and Service Profiles](docs/Workload-Endpoints-and-Service-Profiles.md) | Endpoint ingress, certificates, auth URL, AI gateway and service profile setup |
 | **📋 Prerequisites** | [Controller Prerequisites](docs/EGS-Controller-Prerequisites.md) | Controller cluster requirements |
 | **📋 Prerequisites** | [Worker Prerequisites](docs/EGS-Worker-Prerequisites.md) | Worker cluster requirements |
 | **🗂️ Setup** | [Namespace Creation](docs/Namespace-Creation-README.md) | Pre-create namespaces script |
@@ -39,6 +41,7 @@
 | **💰 Operations** | [Custom Pricing](docs/Custom-Pricing-README.md) | Custom pricing configuration |
 | **🔐 Security** | [Prometheus TLS Authentication](docs/Prometheus-TLS-Authentication.md) | TLS setup for Prometheus |
 | **🔧 Troubleshooting** | [Troubleshooting Guide](docs/Troubleshooting-README.md) | Generate diagnostic bundles for support |
+| **📦 Smart Scaler** | [Smart Scaler App Installation](docs/Smart-Scaler-App-Installation-Runbook.md) | Install the Smart Scaler app on the EGS controller cluster (OpenShift) |
 | **📦 Airgap** | [Airgap Image Management](airgap-image-push/README-airgap-images.md) | Airgap image pull and push |
 
 📚 **User Guide:** [docs.avesha.io/documentation/enterprise-egs](https://docs.avesha.io/documentation/enterprise-egs)
@@ -268,7 +271,7 @@ kubeslice_controller_egs:
   verify_install_timeout: 30
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L75-L136)** for complete example.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L75-L147)** for complete example.
 
 #### PostgreSQL Configuration Options
 
@@ -306,6 +309,7 @@ kubeslice_ui_egs:
         service:
           type: LoadBalancer                   # Use NodePort if LoadBalancer unavailable
       apigw:
+        workloadEndpointDomain: "inference.example.com"   # Domain of AI gateway URLs; see the note below
         env:
           - name: DCGM_METRIC_JOB_VALUE
             value: nvidia-dcgm-exporter        # Must match Prometheus scrape job name
@@ -315,7 +319,14 @@ kubeslice_ui_egs:
   verify_install: false
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L138-L200)** for complete example.
+> **Workload endpoints, AI gateway and service profiles:** `workloadEndpointDomain` here, and
+> `aiops.predictorIngressDomain` and `aiops.predictorAuthUrl` on every worker (Step 4), ship as
+> placeholders. On OpenShift, leave them: the installer reads the values from the clusters, writes
+> them into this file and lists what is still to do. On other Kubernetes, set the worker values by
+> hand. The endpoint ingress, its certificate and the auth route are set up separately: see
+> [Workload Endpoints and Service Profiles](docs/Workload-Endpoints-and-Service-Profiles.md).
+
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L149-L229)** for complete example.
 
 ---
 
@@ -337,6 +348,9 @@ kubeslice_worker_egs:
         imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshasystems
       kubesliceNetworking:
         enabled: false                         # Set true if using KubeSlice networking
+      aiops:
+        predictorIngressDomain: "inference.example.com"           # Base domain of this cluster's workload endpoints
+        predictorAuthUrl: "https://egs-auth.example.com/validate" # Inference auth server on the controller cluster
       operator:
         env:
           - name: DCGM_EXPORTER_JOB_NAME
@@ -359,7 +373,12 @@ kubeslice_worker_egs:
     verify_install_timeout: 60
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L202-L266)** for complete example.
+> **OpenShift:** the config template is the same for every Kubernetes distribution. On OpenShift,
+> set `global.profile.openshift: true` on each worker and uncomment the OpenShift blocks in
+> `egs-installer-config.yaml` (worker `nsm`, `prometheus`, `envoy-gateway`).
+> `install-egs.sh --worker-openshift` does this for you.
+
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L231-L326)** for complete example.
 
 ---
 
@@ -471,7 +490,7 @@ additional_apps:
     verify_install: false
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L288-L415)** for complete additional_apps configuration.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L348-L490)** for complete additional_apps configuration.
 
 ⚠️ **Multi-Cluster Note:** For multi-cluster setups, you need additional entries for each worker cluster with their specific `kubeconfig` and `kubecontext`. See **[Multi-Cluster Example](multi-cluster-example.yaml)**.
 
@@ -533,7 +552,7 @@ commands:
       kubectl get nodes -o json | jq -r '.items[] | select(.status.capacity["nvidia.com/gpu"] != null) | .metadata.name' | xargs -I {} kubectl label nodes {} gke-no-default-nvidia-gpu-device-plugin=true cloud.google.com/gke-accelerator=true --overwrite || true
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L417-L477)** for complete manifests and commands configuration.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L492-L564)** for complete manifests and commands configuration.
 
 ---
 
@@ -581,6 +600,12 @@ These optional settings are available in `egs-installer-config.yaml`:
 ```bash
 ./egs-installer.sh --input-yaml egs-installer-config.yaml
 ```
+
+At the start of the run the installer prints the workload endpoint settings it used or could not
+find, and repeats what is still to do (a missing wildcard route, the auth route, values to set) at
+the end of the summary. To upgrade an existing installation with `helm`, and to deploy an AI gateway
+and a model with a service profile, follow the
+[EGS Upgrade and AI Gateway Runbook](docs/EGS-Upgrade-and-AI-Gateway-Runbook.md).
 
 ---
 

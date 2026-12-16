@@ -49,6 +49,10 @@ The EGS Worker requires several components to be properly configured before inst
 - PV provisioner support in the underlying infrastructure
 - Access to container registry with EGS and NVIDIA images
 - Proper RBAC permissions for monitoring and GPU operations
+- For workload endpoints, AI gateways and service profiles: an ingress-nginx controller with a
+  wildcard DNS record and certificate for the cluster's endpoint domain, and outbound access to the
+  model router and LiteLLM charts and images. See
+  [Workload Endpoints and Service Profiles](Workload-Endpoints-and-Service-Profiles.md), steps 1, 2 and 7
 
 ## EGS Installer Configuration
 
@@ -802,8 +806,8 @@ prometheus:
 - [NVIDIA GPU Operator Troubleshooting](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/troubleshooting.html)
 - [Kube-Prometheus-Stack Documentation](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack)
 - [DCGM Exporter Metrics Reference](https://github.com/NVIDIA/dcgm-exporter)
-- [EGS Worker Values Reference](charts/kubeslice-worker-egs/values.yaml)
-- [GPU Operator Values Reference](charts/gpu-operator/values.yaml)
+- [EGS Worker Values Reference](https://github.com/kubeslice-ent/egs-installation/blob/main/charts/kubeslice-worker-egs/values.yaml)
+- [GPU Operator Values Reference](https://github.com/kubeslice-ent/egs-installation/blob/main/charts/gpu-operator/values.yaml)
 - [EGS Installer Configuration Template](../egs-installer-config.yaml)
 
 ## Support

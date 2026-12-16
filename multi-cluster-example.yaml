@@ -102,6 +102,17 @@ kubeslice_controller_egs:
         postgresDB: "postgres"                 # Change this PostgreSQL database name to your value
         postgresSslmode: disable               # Change this SSL mode for PostgreSQL connection to your value
         prometheusUrl: http://prometheus-kube-prometheus-prometheus.egs-monitoring.svc.cluster.local:9090  # Prometheus URL for monitoring
+    egs:
+      gprManager:
+        # Only with a private CA on the workload endpoint certificates: name of a ConfigMap in this
+        # namespace holding that CA (PEM). gpr-manager needs it to register a model with an AI gateway.
+        # Leave empty when the certificates are publicly trusted, or when the ConfigMap is named
+        # egs-endpoint-ca: the installer finds that one itself.
+        # See docs/Workload-Endpoints-and-Service-Profiles.md.
+        endpointCAConfigMap: ""
+      inferenceAuthServer:
+        cloudSqlProxy:
+          enabled: false # Chart default targets Avesha's GCP Cloud SQL; use kt-postgresql via kubetally-db-credentials
     kubeslice:
       controller:
         endpoint: ""                           # Endpoint of the controller API server; auto-fetched if left empty
@@ -162,11 +173,29 @@ kubeslice_ui_egs:
           ## Extra labels to add onto the Ingress object
           extraLabels: {}
       apigw:
+        # Base domain of the workload endpoints, used to compose AI gateway URLs. It must equal
+        # aiops.predictorIngressDomain of the worker cluster the AI gateways run on.
+        # Leave as it is: the installer takes it from the worker on the controller cluster, or else
+        # from the first worker. Set it only to use the domain of another worker.
+        workloadEndpointDomain: "inference.example.com"
+        vllmRouter:
+          # Only with a private CA on the workload endpoint certificates: name of a ConfigMap in this
+          # namespace holding that CA (PEM) and the key inside it [ca.crt]. The api-gw needs it to ask
+          # each model for the number of sites serving. Leave empty when the certificates are
+          # publicly trusted. Also leave empty when the ConfigMap is named egs-endpoint-ca: the
+          # installer finds that one itself. See docs/Workload-Endpoints-and-Service-Profiles.md.
+          endpointCAConfigMap: ""
+          endpointCAKey: ""
+        workloadEndpointDatabase:
+          cloudSqlProxy:
+            enabled: false # Chart default targets Avesha's GCP Cloud SQL; use kt-postgresql via kubetally-db-credentials
         env:
           - name: DCGM_METRIC_JOB_VALUE
             value: tgi  
           
       egsCoreApis:
+        cloudSqlProxy:
+          enabled: false # same as above
         enabled: true                         # Enable EGS core APIs for the UI
         service:
           type: ClusterIP                  # Service type for the EGS core APIs
@@ -193,6 +222,20 @@ kubeslice_worker_egs:
     inline_values:
       global:
         imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshasystems # Docker registry for worker images
+      aiops:
+        # Base domain of this cluster's workload endpoints: each one is served at
+        # <id>.<predictorIngressDomain>. A wildcard DNS record and certificate for it must reach this
+        # cluster's ingress-nginx. See docs/Workload-Endpoints-and-Service-Profiles.md.
+        # OpenShift: leave as it is. The installer reads it from the cluster: the domain of the
+        # wildcard route to ingress-nginx, or inference.<cluster domain> when there is none yet.
+        # Other Kubernetes: CHANGE THIS.
+        predictorIngressDomain: "inference.example.com"
+        # URL this cluster's endpoint ingress calls to check an API key: the inference auth server
+        # on the controller cluster, path /validate. It must be reachable from here.
+        # OpenShift: leave as it is. The installer reads it from the route to the auth server on the
+        # controller cluster, or uses https://egs-auth.<apps domain>/validate when there is none yet.
+        # Other Kubernetes: CHANGE THIS.
+        predictorAuthUrl: "https://egs-auth.example.com/validate"
       operator:
         env:
           - name: DCGM_EXPORTER_JOB_NAME
@@ -243,6 +286,20 @@ kubeslice_worker_egs:
     inline_values:
       global:
         imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshasystems # Docker registry for worker images
+      aiops:
+        # Base domain of this cluster's workload endpoints: each one is served at
+        # <id>.<predictorIngressDomain>. A wildcard DNS record and certificate for it must reach this
+        # cluster's ingress-nginx. See docs/Workload-Endpoints-and-Service-Profiles.md.
+        # OpenShift: leave as it is. The installer reads it from the cluster: the domain of the
+        # wildcard route to ingress-nginx, or inference.<cluster domain> when there is none yet.
+        # Other Kubernetes: CHANGE THIS.
+        predictorIngressDomain: "inference.example.com"
+        # URL this cluster's endpoint ingress calls to check an API key: the inference auth server
+        # on the controller cluster, path /validate. It must be reachable from here.
+        # OpenShift: leave as it is. The installer reads it from the route to the auth server on the
+        # controller cluster, or uses https://egs-auth.<apps domain>/validate when there is none yet.
+        # Other Kubernetes: CHANGE THIS.
+        predictorAuthUrl: "https://egs-auth.example.com/validate"
       operator:
         env:
           - name: DCGM_EXPORTER_JOB_NAME
@@ -295,6 +352,20 @@ kubeslice_worker_egs:
     inline_values:
       global:
         imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshasystems # Docker registry for worker images
+      aiops:
+        # Base domain of this cluster's workload endpoints: each one is served at
+        # <id>.<predictorIngressDomain>. A wildcard DNS record and certificate for it must reach this
+        # cluster's ingress-nginx. See docs/Workload-Endpoints-and-Service-Profiles.md.
+        # OpenShift: leave as it is. The installer reads it from the cluster: the domain of the
+        # wildcard route to ingress-nginx, or inference.<cluster domain> when there is none yet.
+        # Other Kubernetes: CHANGE THIS.
+        predictorIngressDomain: "inference.example.com"
+        # URL this cluster's endpoint ingress calls to check an API key: the inference auth server
+        # on the controller cluster, path /validate. It must be reachable from here.
+        # OpenShift: leave as it is. The installer reads it from the route to the auth server on the
+        # controller cluster, or uses https://egs-auth.<apps domain>/validate when there is none yet.
+        # Other Kubernetes: CHANGE THIS.
+        predictorAuthUrl: "https://egs-auth.example.com/validate"
       operator:
         env:
           - name: DCGM_EXPORTER_JOB_NAME
@@ -392,9 +463,9 @@ additional_apps:
     #### Inline Helm Values for GPU Operator ####
     inline_values:
       hostPaths:
-        driverInstallDir: "/base/path/to/install
+        driverInstallDir: "/base/path/to/install"
       toolkit:
-        installDir: "/base/path/to/install
+        installDir: "/base/path/to/install"
       cdi:
         enabled: true
         default: true
@@ -427,9 +498,9 @@ additional_apps:
     #### Inline Helm Values for GPU Operator ####
     inline_values:
       hostPaths:
-        driverInstallDir: "/base/path/to/install
+        driverInstallDir: "/base/path/to/install"
       toolkit:
-        installDir: "/base/path/to/install
+        installDir: "/base/path/to/install"
       cdi:
         enabled: true
         default: true
@@ -462,9 +533,9 @@ additional_apps:
     #### Inline Helm Values for GPU Operator ####
     inline_values:
       hostPaths:
-        driverInstallDir: "/base/path/to/install
+        driverInstallDir: "/base/path/to/install"
       toolkit:
-        installDir: "/base/path/to/install
+        installDir: "/base/path/to/install"
       cdi:
         enabled: true
         default: true
