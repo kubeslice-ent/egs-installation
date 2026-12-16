@@ -2109,7 +2109,15 @@ fi  # end: if [ "$CONFIG_PRESERVED" != "true" ] (config generation block 2)
 if [ "$CONFIG_PRESERVED" = "true" ]; then
     print_success "Using preserved configuration: $ORIGINAL_DIR/egs-installer-config.yaml"
     if [ "$WORKER_OPENSHIFT" = "true" ]; then
-        print_warning "--worker-openshift ignored with --preserve-config; in the config, set kubeslice_worker_egs[].inline_values.global.profile.openshift to true and uncomment the OpenShift blocks (worker nsm, prometheus, envoy-gateway)"
+        # --preserve-config uses the config as it is, so the flag changes nothing. Say whether the
+        # config already has the OpenShift settings (it does when generated with --worker-openshift).
+        PRESERVED_WORKERS=$(yq eval '.kubeslice_worker_egs | length' "$ORIGINAL_DIR/egs-installer-config.yaml" 2>/dev/null || echo "0")
+        PRESERVED_WORKERS_NOT_OPENSHIFT=$(yq eval '[.kubeslice_worker_egs[] | select(.inline_values.global.profile.openshift != true or .inline_values.nsm.nsmgr.containerSecurityContext.privileged != true)] | length' "$ORIGINAL_DIR/egs-installer-config.yaml" 2>/dev/null || echo "1")
+        if [ "${PRESERVED_WORKERS:-0}" -gt 0 ] 2>/dev/null && [ "$PRESERVED_WORKERS_NOT_OPENSHIFT" = "0" ]; then
+            print_info "--worker-openshift: the preserved config already has the OpenShift settings (generated with --worker-openshift)"
+        else
+            print_warning "--worker-openshift has no effect with --preserve-config, and the preserved config does not have the OpenShift settings on every worker. Set kubeslice_worker_egs[].inline_values.global.profile.openshift to true and uncomment the OpenShift blocks (worker nsm, prometheus, envoy-gateway), or run without --preserve-config to generate the config again"
+        fi
     fi
 else
     print_success "Configuration updated successfully!"
