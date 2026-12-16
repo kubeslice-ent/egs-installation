@@ -271,7 +271,7 @@ kubeslice_controller_egs:
   verify_install_timeout: 30
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L75-L136)** for complete example.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L75-L147)** for complete example.
 
 #### PostgreSQL Configuration Options
 
@@ -326,7 +326,7 @@ kubeslice_ui_egs:
 > hand. The endpoint ingress, its certificate and the auth route are set up separately: see
 > [Workload Endpoints and Service Profiles](docs/Workload-Endpoints-and-Service-Profiles.md).
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L138-L200)** for complete example.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L149-L229)** for complete example.
 
 ---
 
@@ -373,7 +373,7 @@ kubeslice_worker_egs:
     verify_install_timeout: 60
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L202-L266)** for complete example.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L231-L324)** for complete example.
 
 ---
 
@@ -485,7 +485,7 @@ additional_apps:
     verify_install: false
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L288-L415)** for complete additional_apps configuration.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L346-L486)** for complete additional_apps configuration.
 
 ⚠️ **Multi-Cluster Note:** For multi-cluster setups, you need additional entries for each worker cluster with their specific `kubeconfig` and `kubecontext`. See **[Multi-Cluster Example](multi-cluster-example.yaml)**.
 
@@ -547,7 +547,7 @@ commands:
       kubectl get nodes -o json | jq -r '.items[] | select(.status.capacity["nvidia.com/gpu"] != null) | .metadata.name' | xargs -I {} kubectl label nodes {} gke-no-default-nvidia-gpu-device-plugin=true cloud.google.com/gke-accelerator=true --overwrite || true
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L417-L477)** for complete manifests and commands configuration.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L488-L558)** for complete manifests and commands configuration.
 
 ---
 
