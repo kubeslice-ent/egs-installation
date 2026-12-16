@@ -67,6 +67,8 @@ curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash
 
 Use `--generate-config` (alias `--dry-run`) to generate `egs-installer-config.yaml` and **stop before touching the cluster**. Review it, then re-run the same command without `--generate-config` to install.
 
+> ⚠️ **Edited the generated file? Add `--preserve-config` to the second run.** Without it the installer generates the config again from the template, so your edits are replaced (the edited file is only kept as `egs-installer-config.yaml.bak.<time>`).
+
 ```bash
 # Generate and review the config WITHOUT installing anything
 curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
@@ -76,6 +78,7 @@ curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
   --generate-config
 
 cat egs-installer-config.yaml     # review, then re-run WITHOUT --generate-config to install
+                                  # (add --preserve-config if you edited the file)
 ```
 
 ---
@@ -596,6 +599,7 @@ curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
   --generate-config
 
 # ============ STEP 3: Install for real (re-run WITHOUT --generate-config) ============
+# (add --preserve-config if you edited egs-installer-config.yaml after STEP 2)
 curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
   --local-repo "$LOCAL_REPO" \
   --kubeconfig "$KUBECONFIG_PATH" \
@@ -1132,7 +1136,8 @@ The endpoint domain of every worker, the inference auth URL and the domain used 
 are read from the clusters and written into the generated `egs-installer-config.yaml`. The installer
 prints the values it used, and lists what is still to do (a missing wildcard route, the auth route)
 at the start of the run and in the end summary. On other Kubernetes these values are not detected:
-run with `--generate-config`, set them in the generated file, then run again without the flag. The
+run with `--generate-config`, set them in the generated file, then run again with `--preserve-config`
+instead of `--generate-config` (without it the config is generated again and the values are lost). The
 endpoint ingress, its certificate and the auth route are set up separately: see
 [Workload Endpoints and Service Profiles](Workload-Endpoints-and-Service-Profiles.md).
 
@@ -1142,7 +1147,9 @@ endpoint ingress, its certificate and the auth route are set up separately: see
 > work until real values are set: their URLs use the placeholder domain and every request fails
 > authentication. Run with `--generate-config`, set `aiops.predictorIngressDomain` and
 > `aiops.predictorAuthUrl` on every worker and `kubeslice.apigw.workloadEndpointDomain` in the UI
-> section, then run again without the flag.
+> section, then run the same command again with `--preserve-config` instead of `--generate-config`.
+> Without `--preserve-config` the config is generated again from the template and your values are
+> lost (the edited file is only kept as a `.bak` copy).
 
 ### GPU Nodes Detection
 

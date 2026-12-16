@@ -185,7 +185,8 @@ the worker values are needed. While a value is missing the installer says which 
 
 The quick installer (`install-egs.sh`) runs the same installer, so on OpenShift it needs nothing
 extra. To set values by hand with it, run it with `--generate-config` first, edit the generated
-`egs-installer-config.yaml`, then run it again without the flag.
+`egs-installer-config.yaml`, then run it again with `--preserve-config` instead of
+`--generate-config`. Without `--preserve-config` the config is generated again and the edits are lost.
 
 An existing installation is changed the same way: edit the values and run the installer again; it
 upgrades the releases in place.
