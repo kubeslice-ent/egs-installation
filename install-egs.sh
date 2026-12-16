@@ -95,6 +95,7 @@ LOCAL_REPO=""                  # --local-repo PATH: use a local installer checko
 # GitHub repository details
 EGS_REPO="https://github.com/kubeslice-ent/egs-installation.git"
 EGS_BRANCH="main"
+EGS_BRANCH_SET="false"         # --branch NAME: install from that branch, with no fallback to main
 
 # Function to print colored messages
 print_info() {
@@ -414,6 +415,8 @@ Behavior Flags:
   --preserve-config          Reuse an existing egs-installer-config.yaml as-is (do not regenerate/overwrite)
   --skip-dependency-check    Bypass helm-based prerequisite detection (PostgreSQL/Controller/UI checks)
   --local-repo PATH          Use a local egs-installation checkout instead of cloning from GitHub
+  --branch NAME              Branch of egs-installation to clone (default: main), e.g. release-billings.
+                             Fails if the branch cannot be cloned. Ignored with --local-repo
 
 Common Skip Flags (works for both single & multi-cluster):
   --skip-postgresql          Skip PostgreSQL installation (controller only - PostgreSQL is never on workers)
@@ -705,6 +708,15 @@ while [[ $# -gt 0 ]]; do
             LOCAL_REPO="$2"
             shift 2
             ;;
+        --branch)
+            if [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+                print_error "--branch needs a branch name, e.g. --branch release-billings"
+                exit 1
+            fi
+            EGS_BRANCH="$2"
+            EGS_BRANCH_SET="true"
+            shift 2
+            ;;
         --telemetry-endpoint)
             TELEMETRY_ENDPOINT="$2"
             shift 2
@@ -948,11 +960,19 @@ if [ -n "$LOCAL_REPO" ]; then
     fi
     REPO_SRC="$(cd "$LOCAL_REPO" && pwd)"
     print_success "Using local EGS installer checkout: $REPO_SRC"
+    if [ "$EGS_BRANCH_SET" = "true" ]; then
+        print_warning "--branch $EGS_BRANCH ignored with --local-repo: the checkout is used as it is"
+    fi
 else
-    print_info "Downloading EGS installer..."
+    print_info "Downloading EGS installer (branch: $EGS_BRANCH)..."
     cd "$TEMP_DIR"
     if ! git clone --depth 1 --branch "$EGS_BRANCH" "$EGS_REPO" egs-installation 2>/dev/null; then
         print_error "Failed to download EGS installer from branch: $EGS_BRANCH"
+        if [ "$EGS_BRANCH_SET" = "true" ]; then
+            # An explicit --branch never falls back: installing main instead would be the wrong code.
+            print_info "Check the branch name: git ls-remote --heads $EGS_REPO"
+            exit 1
+        fi
         print_info "Trying main branch..."
         EGS_BRANCH="main"
         if ! git clone --depth 1 --branch "$EGS_BRANCH" "$EGS_REPO" egs-installation; then

@@ -541,6 +541,7 @@ These flags make the installer safer to run repeatedly and easier to review befo
 | `--preserve-config` | Reuse an existing `egs-installer-config.yaml` as-is instead of regenerating it, so manual edits survive a re-run. | Off |
 | `--skip-dependency-check` | Bypass the helm/deployment-based PostgreSQL/Controller/UI prerequisite detection (for dependencies running under non-standard release names). | Off |
 | `--local-repo PATH` | Use a local `egs-installation` checkout instead of cloning from GitHub (air-gapped, pinned-version, or pre-merge `release-*` branch testing). See [Using a Local Checkout](#using-a-local-checkout---local-repo) for examples. | Clone from GitHub |
+| `--branch NAME` | Clone this branch of `egs-installation` instead of `main` (e.g. `release-billings`). Fails if the branch cannot be cloned; never falls back to `main`. Ignored with `--local-repo`. Fetch `install-egs.sh` from the same branch: see [Example D](#example-d--install-straight-from-a-branch---branch). | `main` |
 
 > ✅ **Safe by default:** The installer performs a single up-front tool check and **aborts before any download** if `git`, `kubectl`, `yq`, or `jq` is missing. On any early exit a cleanup trap removes temporary files and restores your original `kubectl` context, so the cluster is never left half-switched. When a config is regenerated, the previous one is backed up to `egs-installer-config.yaml.bak.<timestamp>`.
 
@@ -635,6 +636,22 @@ git checkout release-v1.17.2
 curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
   --local-repo /home/user/egs-installation \
   --kubeconfig ~/.kube/config \
+  --generate-config
+```
+
+#### Example D — Install straight from a branch (`--branch`)
+
+No checkout needed. `repo.egs.avesha.io` serves `install-egs.sh` from `main`, so take the script
+from the branch you install (raw.githubusercontent.com serves any branch), and pass the same branch
+to `--branch` so the charts and `egs-installer.sh` come from it too.
+
+```bash
+export BRANCH="release-billings"
+
+curl -fsSL "https://raw.githubusercontent.com/kubeslice-ent/egs-installation/$BRANCH/install-egs.sh" | bash -s -- \
+  --branch "$BRANCH" \
+  --kubeconfig ~/.kube/config \
+  --license-file egs-license.yaml \
   --generate-config
 ```
 
