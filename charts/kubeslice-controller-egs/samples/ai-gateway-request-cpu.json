@@ -1,0 +1,6 @@
+{
+  "name": "ai-gateway",
+  "workspace": "<workspace>",
+  "namespace": "<app namespace>",
+  "clusterNames": ["<cluster>"]
+}

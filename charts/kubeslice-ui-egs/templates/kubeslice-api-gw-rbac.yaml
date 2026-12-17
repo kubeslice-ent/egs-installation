@@ -35,6 +35,12 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: kubeslice-api-gw
+  {{- $database := .Values.kubeslice.apigw.workloadEndpointDatabase | default dict }}
+  {{- $proxy := $database.cloudSqlProxy | default dict }}
+  {{- if and $database.enabled $proxy.enabled }}
+  annotations:
+    iam.gke.io/gcp-service-account: {{ required "workloadEndpointDatabase.cloudSqlProxy.gcpServiceAccount is required" $proxy.gcpServiceAccount | quote }}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -60,9 +66,12 @@ rules:
     verbs:
       - list
       - get
+  # create: the API gateway writes AI gateway namespace locks with its own identity after
+  # authorizing the caller (D-15); project roles do not grant configmaps.
   - verbs:
       - get
       - list
+      - create
       - update
       - delete
     apiGroups:
@@ -86,6 +95,19 @@ rules:
       - ""
     resources:
       - persistentvolumeclaims
+  # The API gateway writes AI gateway model registrations with its own identity after
+  # authorizing the caller against the project's WorkloadPlacements (D-11).
+  - verbs:
+      - get
+      - list
+      - create
+      - update
+      - patch
+      - delete
+    apiGroups:
+      - gpr.kubeslice.io
+    resources:
+      - gatewaymodelregistrations
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1

@@ -38,6 +38,19 @@ spec:
       {{- if .Values.priorityClassName }}
       priorityClassName: {{ .Values.priorityClassName }}
       {{- end }}
+      {{- if include "egs.isOpenShift" . }}
+      # Label the agent socket dir so non-privileged (container_t) sidecars can reach it.
+      initContainers:
+        - name: set-context
+          image: {{ .Values.selinuxInit.image.registry }}/{{ .Values.selinuxInit.image.repository }}:{{ .Values.selinuxInit.image.tag }}
+          imagePullPolicy: {{ .Values.selinuxInit.image.pullPolicy }}
+          command: ["chcon", "-Rvt", "container_file_t", "/spire-agent-socket/"]
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - mountPath: /spire-agent-socket
+              name: spire-agent-socket-dir
+      {{- end }}
       containers:
         # This is the container which runs the SPIFFE CSI driver.
         - name: spiffe-csi-driver 
@@ -69,7 +82,7 @@ spec:
             - mountPath: {{ .Values.kubeletPath }}/pods
               mountPropagation: Bidirectional
               name: mountpoint-dir
-              {{- if .Values.global.profile.openshift }}
+              {{- if include "egs.isOpenShift" . }}
             # The volume containing mount points for containers in openshift clusters
             - name: openshift-mountpoint-dir
               mountPath: /var/data/kubelet/pods
@@ -113,7 +126,7 @@ spec:
           resources:
             {{- toYaml .Values.nodeDriverRegistrar.resources | nindent 12 }}
       volumes:
-          {{- if .Values.global.profile.openshift }}
+          {{- if include "egs.isOpenShift" . }}
         # where SPIFFE CSI driver mounts volume in openshift clusters 
         - name: openshift-mountpoint-dir
           hostPath:

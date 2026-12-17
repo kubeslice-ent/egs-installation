@@ -1,6 +1,11 @@
 # Default values for k-native.
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
+
+dev:
+  imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshadev
+
+
 global:
   # Global image registry configuration
   imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshasystems
@@ -47,7 +52,7 @@ global:
     priceUpdaterWorkers: 5
 
     # Prometheus URL for monitoring(should be specified if needed)
-    prometheusUrl: http://prometheus-service:9090
+    prometheusUrl: http://egs-monitoring-prometheus-server.egs-monitoring.svc.cluster.local
 
     # Data processing time window (hours ago)
     dataProcessingHoursAgo: 720
@@ -101,7 +106,7 @@ kubeslice:
     # Image name for the KubeSlice controller
     image: kubeslice-controller-ent-egs
     # Image tag for the KubeSlice controller
-    tag: 1.18.0
+    tag: 1.19.0-RELEASE-bd8d4b75
     # Image pull policy for the KubeSlice controller
     pullPolicy: IfNotPresent
     # Configuration for kubeTally, which handles chargeback and metrics
@@ -188,8 +193,12 @@ egs:
     # Image name for the gpr-manager
     image: gpr-manager
     # Image tag for the gpr-manager
-    tag: 1.16.0
+    tag: 1.17.0-RELEASE-21608dd7
     imagePullPolicy: IfNotPresent
+    # ConfigMap in this namespace holding the CA (PEM files) that signs the workers' workload
+    # endpoint certificates. Needed with a private CA: gpr-manager registers linked models with
+    # an AI gateway over the gateway's HTTPS endpoint. Empty: only public CAs are trusted.
+    endpointCAConfigMap: ""
     # Period for checking if there is queue processing needed (in seconds)
     qmgrCheckPeriod: 60
     # Number of times a GPR can be delayed if there is not enough inventory
@@ -366,8 +375,23 @@ egs:
     # and database (global.kubeTally.postgresSecretName).
     enabled: true
     image: egs-inference-auth-server
-    tag: 1.0.0
+    tag: 1.0.2-RELEASE-33f877b0
     imagePullPolicy: IfNotPresent
+    # Cloud SQL Auth Proxy sidecar. Needed because this image builds its Postgres DSN with a
+    # hardcoded sslmode=disable, so it cannot connect to an instance that requires encryption.
+    # The proxy gives it TLS without an application change: the app talks to 127.0.0.1 inside
+    # the pod, and the proxy authenticates with IAM and encrypts everything on the wire.
+    # Enabling this also gives the deployment its own service account instead of the namespace
+    # default. Only enable this where Cloud SQL is the database.
+    cloudSqlProxy:
+      enabled: false
+      image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.18.0
+      # Project:region:instance of the Cloud SQL instance.
+      instanceConnectionName: ""
+      # Google service account holding roles/cloudsql.client, bound to this chart's Kubernetes
+      # service account through Workload Identity.
+      gcpServiceAccount: ""
+      port: 5432
     service:
       type: ClusterIP
     labels:

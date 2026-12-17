@@ -262,7 +262,13 @@ spec:
             configMapKeyRef:
               name: egs-controller-config
               key: DEFAULT_MAX_MEMORY_PER_GPR
-        image: {{ include "kubeslice.image" (dict "image" .Values.egs.gprManager.image "tag" .Values.egs.gprManager.tag "registry" .Values.global.imageRegistry) }}
+        {{- if .Values.egs.gprManager.endpointCAConfigMap }}
+        # Adds the workload endpoint CA to the roots gpr-manager trusts when it registers models
+        # with an AI gateway; the image's own CA bundle file is still read.
+        - name: SSL_CERT_DIR
+          value: /etc/egs-endpoint-ca:/etc/ssl/certs
+        {{- end }}
+        image: {{ include "kubeslice.image" (dict "image" .Values.egs.gprManager.image "tag" .Values.egs.gprManager.tag "registry" .Values.dev.imageRegistry) }}
         imagePullPolicy: "{{ .Values.egs.gprManager.imagePullPolicy }}"
         livenessProbe:
           httpGet:
@@ -288,6 +294,11 @@ spec:
           - mountPath: /tmp/k8s-webhook-server/serving-certs
             name: webhook-certs
             readOnly: true
+          {{- if .Values.egs.gprManager.endpointCAConfigMap }}
+          - mountPath: /etc/egs-endpoint-ca
+            name: egs-endpoint-ca
+            readOnly: true
+          {{- end }}
       securityContext:
       {{- if .Values.egs.gprManager.podSecurityContext }}
       {{ toYaml .Values.egs.gprManager.podSecurityContext | nindent 8 }}
@@ -299,4 +310,9 @@ spec:
           secret:
             defaultMode: 420
             secretName: gpr-admission-webhook-certs
+        {{- if .Values.egs.gprManager.endpointCAConfigMap }}
+        - name: egs-endpoint-ca
+          configMap:
+            name: {{ .Values.egs.gprManager.endpointCAConfigMap | quote }}
+        {{- end }}
       {{- include "kubeslice.imagePullSecrets" . | nindent 6 }}

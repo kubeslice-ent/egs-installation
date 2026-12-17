@@ -1,6 +1,10 @@
 # Default values for k-native.
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
+dev:
+  imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshadev
+
+
 global:
   # Global image registry configuration
   imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshasystems
@@ -61,7 +65,7 @@ kubeslice:
 
   ui:
     image: kubeslice-ui-ent-egs
-    tag: 1.18.0
+    tag: 1.16.0-RELEASE-d6003e85
     pullPolicy: IfNotPresent
     service:
       type: ClusterIP
@@ -101,7 +105,7 @@ kubeslice:
                     operator: "DoesNotExist"
   uiv2:
     image: kubeslice-ui-v2-ent-egs
-    tag: 1.18.0
+    tag: 1.19.0-RELEASE-b2fce553
     pullPolicy: IfNotPresent
     service:
       type: ClusterIP
@@ -249,8 +253,87 @@ kubeslice:
 
   apigw:
     image: kubeslice-api-gw-ent-egs
-    tag: 1.18.0
+    tag: 1.19.0-RELEASE-e24994a5
     pullPolicy: IfNotPresent
+    # true: GPU availability fails without the gpu-pricing-config ConfigMap and drops unpriced options.
+    gpuPricingRequired: false
+    # Database used to store API keys for token-protected custom workload endpoints.
+    # Defaults to the same Postgres credentials Secret used by egs-core-apis.
+    workloadEndpointDatabase:
+      enabled: true
+      secretName: "kubetally-db-credentials"
+      ssl: false
+      # Same credential database as egs.inferenceAuthServer in the controller chart; used when secretName is empty.
+      existingSecret: kubetally-db-credentials
+      cloudSqlProxy:
+        enabled: false
+        image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.18.0
+        instanceConnectionName: ""
+        # DevOps must bind kubeslice-controller/kubeslice-api-gw to this account.
+        gcpServiceAccount: ""
+        port: 5432
+    # Base domain of worker workload-endpoint ingresses, used by the AI gateway flow to compose
+    # PROXY_BASE_URL. Must equal the workers' aiops.predictorIngressDomain (PREDICTOR_INGRESS_DOMAIN).
+    # Left empty by default: WORKLOAD_ENDPOINT_DOMAIN is not set on the api-gw container.
+    workloadEndpointDomain: ""
+    # AI gateway (LiteLLM) settings. Each one left empty/null is not passed to the api-gw
+    # container, which then uses its built-in default (shown in brackets). Never put secrets here.
+    aiGateway:
+      # LiteLLM Helm chart and version, e.g. an air-gapped OCI mirror
+      # [oci://ghcr.io/berriai/litellm-helm, 1.106.6]. Another version must keep the same values.
+      chart: ""
+      chartVersion: ""
+      # LiteLLM image for the proxy and its migrations Job [the chart's image and appVersion].
+      imageRepository: ""
+      imageTag: ""
+      # LiteLLM proxy replicas per gateway [1]. Replicas share the database for models and keys;
+      # without Redis, rate limits and caches are per replica.
+      replicas: null
+      # LiteLLM proxy resources, as the chart's `resources` value. Empty ({}) leaves LITELLM_RESOURCES
+      # unset and the api-gw uses its built-in defaults (D-22a): requests cpu 250m, memory 768Mi;
+      # limits memory 2Gi (no CPU limit). The migrations Job that runs with each install/upgrade has
+      # its own built-in defaults: requests cpu 100m, memory 512Mi; limits memory 1Gi.
+      # `resources: none` opts out and sets no requests/limits (the behaviour before D-22a).
+      # An override replaces the proxy defaults as a whole, e.g.
+      # resources:
+      #   requests: {cpu: "1", memory: 4Gi}
+      #   limits: {memory: 4Gi}
+      resources: {}
+      # ServiceAccount names whose X-EGS-Caller-* headers the api-gw trusts, comma-separated
+      # [kubeslice-rbac-rw-admin]. It must include the ServiceAccount of the EGS token the SaaS
+      # backend calls with (Secret smart-scaler-controller/egs-admin-details). A request from any
+      # other ServiceAccount acts as that ServiceAccount, not as the signed-in user.
+      trustedCallerSAs: ""
+      # Database status lookups made when listing AI gateways.
+      dbStatus:
+        timeoutMs: null     # per lookup [5000]
+        concurrency: null   # lookups at a time per list request [10]
+        cacheMs: null       # per-replica status cache TTL; 0 disables it [30000]
+    # vLLM router settings for tiered model deployments (one router per model). Each one left
+    # empty is not passed to the api-gw container, which then uses its built-in default (shown
+    # in brackets). The router chart is installed on the worker cluster by the aiops operator,
+    # so an air-gapped install must point all of these at a registry the workers can reach.
+    vllmRouter:
+      # Router Helm chart and version [vllm/vllm-stack, 0.1.14]. An OCI mirror is given as
+      # chart: oci://<registry>/<path>/vllm-stack; repoUrl is then not used.
+      chart: ""
+      chartVersion: ""
+      # Helm repository URL for a non-OCI chart [https://vllm-project.github.io/production-stack].
+      repoUrl: ""
+      # Router image. This one is lmcache/lmstack-router v0.1.14 with request failover: a request
+      # that cannot reach one replica (2 s connect timeout) is retried once on another, and the
+      # setting survives the router's config reloads. Empty values fall back to the api-gw's
+      # built-in stock image [lmcache/lmstack-router, v0.1.14], which has no failover. Another
+      # version must keep the same arguments. Routers already deployed keep their image until the
+      # model is redeployed.
+      imageRepository: "harbor.saas1.smart-scaler.io/smartscaler/egs-ai-gateway-poc"
+      imageTag: "lmstack-router-v0.1.14-egs-failover1-202612140829"
+      # ConfigMap in this namespace holding the CA that signs the workers' workload endpoint
+      # certificates, and the key inside it [ca.crt]. Needed with a private CA so the api-gw can
+      # ask each model's router which sites are serving; without it the "sites ready" count is
+      # not shown. Empty: no CA is mounted.
+      endpointCAConfigMap: ""
+      endpointCAKey: ""
     env:
       - name: DCGM_METRIC_JOB_VALUE
         value: gpu-metrics
@@ -300,9 +383,43 @@ kubeslice:
 
   egsCoreApis:
     enabled: true
+    # Enables linking model-name (KServe) deployments to an AI gateway; off until the custom-placement path is verified.
+    gatewayLinkKServeEnabled: "false"
+    # Postgres (litellm-db) that egs-core-apis creates on the worker for each AI gateway.
+    # Every field is optional: an empty value leaves the GATEWAY_DB_* env var unset, and core-apis
+    # then uses postgres:16, a 10Gi volume and its built-in resources (D-22a): requests cpu 100m,
+    # memory 256Mi; limits memory 1Gi; no CPU limit. Set a request or limit to "none" to leave that
+    # one unset (the behaviour before D-22a). Values only apply to databases created afterwards; an
+    # existing litellm-db StatefulSet is never updated.
+    gatewayDatabase:
+      image: ""        # GATEWAY_DB_IMAGE
+      storage: ""      # GATEWAY_DB_STORAGE, e.g. 20Gi
+      resources:
+        requests:
+          cpu: ""      # GATEWAY_DB_CPU_REQUEST [100m]
+          memory: ""   # GATEWAY_DB_MEMORY_REQUEST [256Mi]
+        limits:
+          cpu: ""      # GATEWAY_DB_CPU_LIMIT [none]
+          memory: ""   # GATEWAY_DB_MEMORY_LIMIT [1Gi]
+    # Cloud SQL Auth Proxy sidecar. Needed because this image builds its Postgres DSN with a
+    # hardcoded sslmode=disable, so it cannot connect to an instance that requires encryption.
+    # The proxy gives it TLS without an application change: the app talks to 127.0.0.1 inside
+    # the pod, and the proxy authenticates with IAM and encrypts everything on the wire.
+    # Only enable this where Cloud SQL is the database.
+    cloudSqlProxy:
+      enabled: false
+      image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.18.0
+      # Project:region:instance of the Cloud SQL instance.
+      instanceConnectionName: ""
+      # Google service account holding roles/cloudsql.client, bound to this chart's Kubernetes
+      # service account through Workload Identity.
+      gcpServiceAccount: ""
+      port: 5432
     image: egs-core-apis
-    tag: 1.15.0
+    tag: 1.16.0-RELEASE-c07e8eb8
     pullPolicy: IfNotPresent
+    # Hugging Face token for inference model downloads. Do not commit; pass with --set at install time.
+    inferenceModelToken: ""
     service:
       type: ClusterIP
     labels:
@@ -356,7 +473,7 @@ kubeslice:
     pullPolicy: IfNotPresent
 
   prometheus:
-    url: http://prometheus-service:9090 #Prometheus URL for monitoring(should be specified if needed)
+    url: http://egs-monitoring-prometheus-server.egs-monitoring.svc.cluster.local #Prometheus URL for monitoring(should be specified if needed)
 
 egs:
   InventoryManagerAddress: egs-inventory-manager:80

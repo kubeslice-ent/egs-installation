@@ -142,6 +142,15 @@ rules:
   - get
   - patch
   - update
+# Workload endpoint host published by the gateway cluster
+- apiGroups:
+  - worker.kubeslice.io
+  resources:
+  - workerslicensgateways
+  verbs:
+  - get
+  - list
+  - watch
 - apiGroups:
   - controller.kubeslice.io
   resources:
@@ -182,6 +191,80 @@ rules:
   - get
   - list
   - watch
+  - patch
+  - update
+# Needed for SliceConfig owner refs (blockOwnerDeletion) on OpenShift
+- apiGroups:
+  - controller.kubeslice.io
+  resources:
+  - sliceconfigs/finalizers
+  verbs:
+  - update
+# Workload endpoint gateway: one SliceNSGateway per protected-ingress WorkloadPlacement
+- apiGroups:
+  - controller.kubeslice.io
+  resources:
+  - slicensgateways
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+# AI gateway: GatewayModelRegistration reconciler
+- apiGroups:
+  - gpr.kubeslice.io
+  resources:
+  - gatewaymodelregistrations
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - gpr.kubeslice.io
+  resources:
+  - gatewaymodelregistrations/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - gpr.kubeslice.io
+  resources:
+  - gatewaymodelregistrations/status
+  verbs:
+  - get
+  - patch
+  - update
+# Parity with gpr-manager config/rbac/role.yaml for rules not covered above
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - services/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - worker.kubeslice.io
+  resources:
+  - gpuworkloads/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - worker.kubeslice.io
+  resources:
+  - gpuworkloads/status
+  verbs:
+  - get
   - patch
   - update
 ---

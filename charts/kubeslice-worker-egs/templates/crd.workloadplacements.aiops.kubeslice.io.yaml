@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.14.0
+    controller-gen.kubebuilder.io/version: v0.20.1
   name: workloadplacements.aiops.kubeslice.io
 spec:
   group: aiops.kubeslice.io
@@ -146,6 +146,22 @@ spec:
                   - releaseNamespace
                   type: object
                 type: array
+              ingress:
+                description: IngressSpec enables a token-protected HTTP endpoint for
+                  a supplied Service.
+                properties:
+                  auth:
+                    default: egs
+                    description: 'Auth selects ingress authentication: egs enforces
+                      the nginx auth subrequest, none is passthrough for self-authenticating
+                      workloads such as LiteLLM.'
+                    enum:
+                    - egs
+                    - none
+                    type: string
+                  enabled:
+                    type: boolean
+                type: object
               manifestResources:
                 description: Manifests represents a list of kuberenetes resources
                   to be deployed on the managed cluster.
@@ -160,6 +176,27 @@ spec:
                       description: Name is the unique name of manifest resource that
                         maps to workload step
                       type: string
+                  type: object
+                type: array
+              rolloutTimeout:
+                description: |-
+                  RolloutTimeout caps how long a redeploy keeps status.redeploying true while the
+                  Deployments and StatefulSets of its steps roll out. Defaults to 15m.
+                  Valid formats: "15m", "1h", "900s", etc.
+                type: string
+              secretRefs:
+                items:
+                  description: SecretRef names a Secret copied from the controller
+                    project namespace into TargetNamespace on the worker cluster before
+                    steps run.
+                  properties:
+                    name:
+                      type: string
+                    targetNamespace:
+                      type: string
+                  required:
+                  - name
+                  - targetNamespace
                   type: object
                 type: array
               serviceAccount:
@@ -208,16 +245,8 @@ spec:
                   4. Degraded represents the current state of workload does not match the desired
                   state for a certain period.
                 items:
-                  description: "Condition contains details for one aspect of the current
-                    state of this API Resource.\n---\nThis struct is intended for
-                    direct use as an array at the field path .status.conditions.  For
-                    example,\n\n\n\ttype FooStatus struct{\n\t    // Represents the
-                    observations of a foo's current state.\n\t    // Known .status.conditions.type
-                    are: \"Available\", \"Progressing\", and \"Degraded\"\n\t    //
-                    +patchMergeKey=type\n\t    // +patchStrategy=merge\n\t    // +listType=map\n\t
-                    \   // +listMapKey=type\n\t    Conditions []metav1.Condition `json:\"conditions,omitempty\"
-                    patchStrategy:\"merge\" patchMergeKey:\"type\" protobuf:\"bytes,1,rep,name=conditions\"`\n\n\n\t
-                    \   // other fields\n\t}"
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
                   properties:
                     lastTransitionTime:
                       description: |-
@@ -258,12 +287,7 @@ spec:
                       - Unknown
                       type: string
                     type:
-                      description: |-
-                        type of condition in CamelCase or in foo.example.com/CamelCase.
-                        ---
-                        Many .condition.type values are consistent across resources like Available, but because arbitrary conditions can be
-                        useful (see .node.status.conditions), the ability to deconflict is important.
-                        The regex it matches is (dns1123SubdomainFmt/)?(qualifiedNameFmt)
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
                       maxLength: 316
                       pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
                       type: string
@@ -281,6 +305,16 @@ spec:
                 description: HelmReleaseCondition represents the conditions of the
                   Helm release
                 type: string
+              ingress:
+                description: IngressStatus reports the endpoint for one cluster placement.
+                properties:
+                  host:
+                    type: string
+                  ready:
+                    type: boolean
+                  reason:
+                    type: string
+                type: object
               manifestConditions:
                 description: |-
                   ManifestConditions represents the conditions of each resource in workloadtemplate deployed on
@@ -294,18 +328,8 @@ spec:
                       description: Conditions represents the conditions of this resource
                         on the managed cluster
                       items:
-                        description: "Condition contains details for one aspect of
-                          the current state of this API Resource.\n---\nThis struct
-                          is intended for direct use as an array at the field path
-                          .status.conditions.  For example,\n\n\n\ttype FooStatus
-                          struct{\n\t    // Represents the observations of a foo's
-                          current state.\n\t    // Known .status.conditions.type are:
-                          \"Available\", \"Progressing\", and \"Degraded\"\n\t    //
-                          +patchMergeKey=type\n\t    // +patchStrategy=merge\n\t    //
-                          +listType=map\n\t    // +listMapKey=type\n\t    Conditions
-                          []metav1.Condition `json:\"conditions,omitempty\" patchStrategy:\"merge\"
-                          patchMergeKey:\"type\" protobuf:\"bytes,1,rep,name=conditions\"`\n\n\n\t
-                          \   // other fields\n\t}"
+                        description: Condition contains details for one aspect of
+                          the current state of this API Resource.
                         properties:
                           lastTransitionTime:
                             description: |-
@@ -347,12 +371,7 @@ spec:
                             - Unknown
                             type: string
                           type:
-                            description: |-
-                              type of condition in CamelCase or in foo.example.com/CamelCase.
-                              ---
-                              Many .condition.type values are consistent across resources like Available, but because arbitrary conditions can be
-                              useful (see .node.status.conditions), the ability to deconflict is important.
-                              The regex it matches is (dns1123SubdomainFmt/)?(qualifiedNameFmt)
+                            description: type of condition in CamelCase or in foo.example.com/CamelCase.
                             maxLength: 316
                             pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
                             type: string
@@ -396,14 +415,26 @@ spec:
                       type: object
                   required:
                   - conditions
+                  - identifier
                   type: object
                 type: array
               message:
                 description: Message provides human-readable context about the current
                   state.
                 type: string
+              observedRedeploy:
+                description: |-
+                  ObservedRedeploy is the egs.kubeslice.io/redeploy annotation value the current or
+                  last run started with. A finished placement whose annotation differs runs again.
+                type: string
               phase:
                 type: string
+              redeploying:
+                description: |-
+                  Redeploying is true while a run started by a new redeploy token is in progress,
+                  including the wait for its Deployments and StatefulSets to roll out after the last
+                  step (see the RolledOut condition). Such a run skips cmdExec steps.
+                type: boolean
               startTime:
                 description: StartTime is when execution began.
                 format: date-time

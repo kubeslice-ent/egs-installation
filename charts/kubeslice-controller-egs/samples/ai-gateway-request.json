@@ -1,0 +1,14 @@
+{
+  "name": "ai-gateway",
+  "workspace": "<workspace>",
+  "namespace": "<app namespace>",
+  "clusterNames": ["<cluster>"],
+  "gprDetails": {
+    "memoryPerGpu": 1,
+    "enableAutoGpuSelection": true,
+    "numberOfGPUs": 1,
+    "numberOfGPUNodes": 1,
+    "exitDuration": "7d0h0m",
+    "priority": 1
+  }
+}

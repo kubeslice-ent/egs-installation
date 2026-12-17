@@ -3,14 +3,19 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.15.0
+    controller-gen.kubebuilder.io/version: v0.16.5
   name: workloadplacements.gpr.kubeslice.io
 spec:
   group: gpr.kubeslice.io
   names:
+    categories:
+    - all
     kind: WorkloadPlacement
     listKind: WorkloadPlacementList
     plural: workloadplacements
+    shortNames:
+    - slicewp
+    - slicewps
     singular: workloadplacement
   scope: Namespaced
   versions:
@@ -221,6 +226,22 @@ spec:
                   - releaseNamespace
                   type: object
                 type: array
+              ingress:
+                description: IngressSpec enables a token-protected HTTP endpoint for
+                  a supplied Service.
+                properties:
+                  auth:
+                    default: egs
+                    description: 'Auth selects ingress authentication: egs enforces
+                      the nginx auth subrequest, none is passthrough for self-authenticating
+                      workloads such as LiteLLM.'
+                    enum:
+                    - egs
+                    - none
+                    type: string
+                  enabled:
+                    type: boolean
+                type: object
               manifestResources:
                 description: ManifestResources represents a list of kuberenetes resources
                   to be deployed on the managed cluster.
@@ -244,6 +265,21 @@ spec:
               numPlacements:
                 description: NumPlacements is the number of placements to be created
                 type: integer
+              secretRefs:
+                items:
+                  description: SecretRef names a Secret copied from the controller
+                    project namespace into TargetNamespace on the worker cluster before
+                    steps run.
+                  properties:
+                    name:
+                      type: string
+                    targetNamespace:
+                      type: string
+                  required:
+                  - name
+                  - targetNamespace
+                  type: object
+                type: array
               serviceAccountName:
                 description: ServiceAccount is the name of the service account to
                   be used for the workload
@@ -264,6 +300,17 @@ spec:
                   - type
                   type: object
                 type: array
+              workloadComputeType:
+                default: gpu
+                description: |-
+                  WorkloadComputeType selects whether this placement provisions GPUs.
+                  gpu (default): a GPUProvisioningRequest is created per target cluster and the workload is gated on GPU availability.
+                  cpu: no GPU is requested and gprDetails must be empty; the workload is deployed directly.
+                  Immutable after creation.
+                enum:
+                - gpu
+                - cpu
+                type: string
               workspaceName:
                 description: WorkspaceName is the name of the workspace to place the
                   workload
@@ -293,18 +340,8 @@ spec:
                         4. Degraded represents the current state of workload does not match the desired
                         state for a certain period.
                       items:
-                        description: "Condition contains details for one aspect of
-                          the current state of this API Resource.\n---\nThis struct
-                          is intended for direct use as an array at the field path
-                          .status.conditions.  For example,\n\n\n\ttype FooStatus
-                          struct{\n\t    // Represents the observations of a foo's
-                          current state.\n\t    // Known .status.conditions.type are:
-                          \"Available\", \"Progressing\", and \"Degraded\"\n\t    //
-                          +patchMergeKey=type\n\t    // +patchStrategy=merge\n\t    //
-                          +listType=map\n\t    // +listMapKey=type\n\t    Conditions
-                          []metav1.Condition `json:\"conditions,omitempty\" patchStrategy:\"merge\"
-                          patchMergeKey:\"type\" protobuf:\"bytes,1,rep,name=conditions\"`\n\n\n\t
-                          \   // other fields\n\t}"
+                        description: Condition contains details for one aspect of
+                          the current state of this API Resource.
                         properties:
                           lastTransitionTime:
                             description: |-
@@ -346,12 +383,7 @@ spec:
                             - Unknown
                             type: string
                           type:
-                            description: |-
-                              type of condition in CamelCase or in foo.example.com/CamelCase.
-                              ---
-                              Many .condition.type values are consistent across resources like Available, but because arbitrary conditions can be
-                              useful (see .node.status.conditions), the ability to deconflict is important.
-                              The regex it matches is (dns1123SubdomainFmt/)?(qualifiedNameFmt)
+                            description: type of condition in CamelCase or in foo.example.com/CamelCase.
                             maxLength: 316
                             pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
                             type: string
@@ -407,6 +439,17 @@ spec:
                           format: date-time
                           type: string
                       type: object
+                    ingress:
+                      description: IngressStatus reports the endpoint for one cluster
+                        placement.
+                      properties:
+                        host:
+                          type: string
+                        ready:
+                          type: boolean
+                        reason:
+                          type: string
+                      type: object
                     manifestConditions:
                       description: |-
                         ManifestConditions represents the conditions of each resource in workloadtemplate deployed on
@@ -416,6 +459,66 @@ spec:
                           ManifestCondition represents the conditions of the resources deployed on
                           managed cluster
                         properties:
+                          conditions:
+                            description: Conditions reports the observed resource
+                              application status from the worker.
+                            items:
+                              description: Condition contains details for one aspect
+                                of the current state of this API Resource.
+                              properties:
+                                lastTransitionTime:
+                                  description: |-
+                                    lastTransitionTime is the last time the condition transitioned from one status to another.
+                                    This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                                  format: date-time
+                                  type: string
+                                message:
+                                  description: |-
+                                    message is a human readable message indicating details about the transition.
+                                    This may be an empty string.
+                                  maxLength: 32768
+                                  type: string
+                                observedGeneration:
+                                  description: |-
+                                    observedGeneration represents the .metadata.generation that the condition was set based upon.
+                                    For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                                    with respect to the current state of the instance.
+                                  format: int64
+                                  minimum: 0
+                                  type: integer
+                                reason:
+                                  description: |-
+                                    reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                                    Producers of specific condition types may define expected values and meanings for this field,
+                                    and whether the values are considered a guaranteed API.
+                                    The value should be a CamelCase string.
+                                    This field may not be empty.
+                                  maxLength: 1024
+                                  minLength: 1
+                                  pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                                  type: string
+                                status:
+                                  description: status of the condition, one of True,
+                                    False, Unknown.
+                                  enum:
+                                  - "True"
+                                  - "False"
+                                  - Unknown
+                                  type: string
+                                type:
+                                  description: type of condition in CamelCase or in
+                                    foo.example.com/CamelCase.
+                                  maxLength: 316
+                                  pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                                  type: string
+                              required:
+                              - lastTransitionTime
+                              - message
+                              - reason
+                              - status
+                              - type
+                              type: object
+                            type: array
                           identifier:
                             description: resourceId represents the identity of a resource
                               linking to manifests in spec.
@@ -457,6 +560,11 @@ spec:
                       type: string
                     phase:
                       type: string
+                    redeploying:
+                      description: |-
+                        Redeploying is relayed from the worker WorkloadPlacement status. It is true while a
+                        redeploy runs on the cluster, including the wait for the pods to roll out.
+                      type: boolean
                     startTime:
                       description: StartTime is when execution began.
                       format: date-time
@@ -490,6 +598,25 @@ spec:
                       type: string
                   type: object
                 type: array
+              endpoint:
+                description: Endpoint is the URL host the protected ingress is reachable
+                  at
+                properties:
+                  clusterName:
+                    description: ClusterName is the gateway cluster serving the endpoint
+                    type: string
+                  host:
+                    description: Host is the endpoint host; empty until the gateway
+                      cluster publishes it
+                    type: string
+                  ready:
+                    description: Ready is true when the gateway serves the host and
+                      a placed cluster serves the workload
+                    type: boolean
+                  reason:
+                    description: Reason explains why the endpoint is not ready
+                    type: string
+                type: object
               message:
                 description: Message is the message for the failure of the workload
                   placement

@@ -64,7 +64,7 @@ spec:
         - --num-of-app-services-per-cr=50
         command:
         - /manager
-        image: {{ include "kubeslice.image" (dict "imageRoot" .Values.operator "global" .Values.global) }}
+        image: {{ include "kubeslice.image" (dict "imageRoot" .Values.operator "global" .Values.dev) }}
         imagePullPolicy: {{ include "kubeslice.imagePullPolicy" (dict "pullPolicy" .Values.operator.pullPolicy "global" .Values.global) }}
         env:
           - name: PROMETHEUS_SERVICE_ENDPOINT
@@ -100,6 +100,8 @@ spec:
             value: '{{ .Values.operator.excludeNamespaces | join "," }}'
           - name: SLICE_RBAC_SA_TOKEN_EXPIRATION_SECONDS
             value: "{{ .Values.operator.sliceRbacSaTokenExpirationSeconds | int }}"
+          - name: ENABLE_OPENSHIFT_SCC_BINDING
+            value: "{{ include "egs.isOpenShift" . | default "false" }}"
           - name: AVESHA_VL3_ROUTER_IMAGE
             value: {{ include "kubeslice.image" (dict "imageRoot" .Values.router "global" .Values.global) }}
           - name: AVESHA_VL3_ROUTER_PULLPOLICY

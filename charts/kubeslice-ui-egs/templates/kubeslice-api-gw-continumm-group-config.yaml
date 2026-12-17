@@ -1,3 +1,5 @@
+{{- /* Preserve existing continuum groups on upgrade; default to [] on fresh install */}}
+{{- $existing := lookup "v1" "ConfigMap" "kubeslice-controller" "continuum-groups-config" }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -5,6 +7,5 @@ metadata:
   name: continuum-groups-config
   namespace: kubeslice-controller
 data:
-  continuumGroups: "[]"
+  continuumGroups: {{ dig "data" "continuumGroups" "[]" $existing | quote }}
 ---
-

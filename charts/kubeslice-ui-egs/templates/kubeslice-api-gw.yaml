@@ -1,3 +1,5 @@
+{{- $database := .Values.kubeslice.apigw.workloadEndpointDatabase | default dict -}}
+{{- $proxy := $database.cloudSqlProxy | default dict -}}
 ---
 apiVersion: v1
 kind: Service
@@ -60,14 +62,92 @@ spec:
       affinity:
       {{ toYaml .Values.kubeslice.apigw.affinity | nindent 8 }}
       {{- end }}
+      {{- if and $database.enabled $proxy.enabled }}
+      # Match the auth-server chart's native sidecar: start before the gateway.
+      initContainers:
+        - name: cloud-sql-proxy
+          image: {{ required "workloadEndpointDatabase.cloudSqlProxy.image is required" $proxy.image | quote }}
+          restartPolicy: Always
+          args:
+            - --private-ip
+            - --port={{ $proxy.port | default 5432 }}
+            - --health-check
+            - --http-address=0.0.0.0
+            - --http-port=9801
+            - --structured-logs
+            - {{ required "workloadEndpointDatabase.cloudSqlProxy.instanceConnectionName is required" $proxy.instanceConnectionName | quote }}
+          startupProbe:
+            httpGet:
+              path: /startup
+              port: 9801
+            periodSeconds: 2
+            timeoutSeconds: 5
+            failureThreshold: 30
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+      {{- end }}
       containers:
-        - image: {{ include "component.image" (dict "component" .Values.kubeslice.apigw "global" .Values.global "context" .) }}
+        - image: {{ include "component.image" (dict "component" .Values.kubeslice.apigw "global" .Values.dev "context" .) }}
           imagePullPolicy: {{ include "component.imagePullPolicy" (dict "component" .Values.kubeslice.apigw "global" .Values.global "context" .) }}
           env:
+            {{- if $database.enabled }}
+            # Credential store for token-protected custom workload endpoints (workload-placement ingress).
+            # Reuses the inference credential database; see mesh-api-gateway-ent-egs/docs/workload-endpoints.md.
+            {{- $secret := required "workloadEndpointDatabase.secretName or existingSecret is required" ($database.secretName | default $database.existingSecret) }}
+            - name: DATABASE_ADDR
+              {{- if $proxy.enabled }}
+              value: "127.0.0.1"
+              {{- else }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: postgresAddr
+              {{- end }}
+            - name: DATABASE_PORT
+              {{- if $proxy.enabled }}
+              value: {{ $proxy.port | default 5432 | quote }}
+              {{- else }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: postgresPort
+              {{- end }}
+            - name: DATABASE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: postgresUser
+            - name: DATABASE_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: postgresPassword
+            - name: DATABASE_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: postgresDB
+            - name: DATABASE_SSL
+              value: {{ $database.ssl | quote }}
+            {{- end }}
             {{- if .Values.kubeslice.apigw.env }}
             {{- range .Values.kubeslice.apigw.env }}
             - name: {{ .name }}
+              {{- if hasKey . "valueFrom" }}
+              valueFrom: {{ toYaml .valueFrom | nindent 16 }}
+              {{- else }}
               value: {{ .value }}
+              {{- end }}
             {{- end }}
             {{- end }}
             - name: KUBESLICE_METRIC_JOB_VALUE
@@ -96,6 +176,86 @@ spec:
               value: {{ .Values.egs.QueueManagerAddress }}
             - name: CORE_APIS_ENDPOINT
               value: {{ .Values.egs.CoreApisUrl }}
+            - name: GPU_PRICING_REQUIRED
+              value: {{ .Values.kubeslice.apigw.gpuPricingRequired | default false | quote }}
+          {{- if .Values.kubeslice.apigw.workloadEndpointDomain }}
+            - name: WORKLOAD_ENDPOINT_DOMAIN
+              value: {{ .Values.kubeslice.apigw.workloadEndpointDomain | quote }}
+          {{- end }}
+          {{- with .Values.kubeslice.apigw.aiGateway }}
+          {{- /* AI gateway knobs: each is set only when its value is, so the defaults stay in the api-gw code.
+                 Numbers from a values file are float64; int64 keeps 1000000 from rendering as 1e+06. */}}
+          {{- if .chart }}
+            - name: LITELLM_CHART
+              value: {{ .chart | quote }}
+          {{- end }}
+          {{- if .chartVersion }}
+            - name: LITELLM_CHART_VERSION
+              value: {{ .chartVersion | quote }}
+          {{- end }}
+          {{- if .imageRepository }}
+            - name: LITELLM_IMAGE_REPOSITORY
+              value: {{ .imageRepository | quote }}
+          {{- end }}
+          {{- if .imageTag }}
+            - name: LITELLM_IMAGE_TAG
+              value: {{ .imageTag | quote }}
+          {{- end }}
+          {{- if .replicas }}
+            - name: LITELLM_REPLICAS
+              value: {{ ternary (int64 .replicas | toString) (toString .replicas) (kindIs "float64" .replicas) | quote }}
+          {{- end }}
+          {{- if .resources }}
+            - name: LITELLM_RESOURCES
+              value: {{ .resources | toJson | quote }}
+          {{- end }}
+          {{- if .trustedCallerSAs }}
+            - name: AI_GATEWAY_TRUSTED_CALLER_SAS
+              value: {{ .trustedCallerSAs | quote }}
+          {{- end }}
+          {{- with .dbStatus }}
+          {{- if .timeoutMs }}
+            - name: AI_GATEWAY_DB_STATUS_TIMEOUT_MS
+              value: {{ ternary (int64 .timeoutMs | toString) (toString .timeoutMs) (kindIs "float64" .timeoutMs) | quote }}
+          {{- end }}
+          {{- if .concurrency }}
+            - name: AI_GATEWAY_DB_STATUS_CONCURRENCY
+              value: {{ ternary (int64 .concurrency | toString) (toString .concurrency) (kindIs "float64" .concurrency) | quote }}
+          {{- end }}
+          {{- if not (kindIs "invalid" .cacheMs) }}
+            - name: AI_GATEWAY_DB_STATUS_CACHE_MS
+              value: {{ ternary (int64 .cacheMs | toString) (toString .cacheMs) (kindIs "float64" .cacheMs) | quote }}
+          {{- end }}
+          {{- end }}
+          {{- end }}
+          {{- with .Values.kubeslice.apigw.vllmRouter }}
+          {{- /* vLLM router knobs for tiered model deployments: each is set only when its value is, so
+                 the defaults stay in the api-gw code. */}}
+          {{- if .chart }}
+            - name: VLLM_ROUTER_CHART
+              value: {{ .chart | quote }}
+          {{- end }}
+          {{- if .chartVersion }}
+            - name: VLLM_ROUTER_CHART_VERSION
+              value: {{ .chartVersion | quote }}
+          {{- end }}
+          {{- if .repoUrl }}
+            - name: VLLM_ROUTER_REPO_URL
+              value: {{ .repoUrl | quote }}
+          {{- end }}
+          {{- if .imageRepository }}
+            - name: VLLM_ROUTER_IMAGE_REPOSITORY
+              value: {{ .imageRepository | quote }}
+          {{- end }}
+          {{- if .imageTag }}
+            - name: VLLM_ROUTER_IMAGE_TAG
+              value: {{ .imageTag | quote }}
+          {{- end }}
+          {{- if .endpointCAConfigMap }}
+            - name: NODE_EXTRA_CA_CERTS
+              value: /etc/egs-endpoint-ca/{{ .endpointCAKey | default "ca.crt" }}
+          {{- end }}
+          {{- end }}
             - name: CONTROLLER_PROMETHEUS_TLS_ENABLED
               value: {{ .Values.egs.ControllerPrometheusTlsEnabled | quote   }}
           {{- if eq .Values.egs.ControllerPrometheusTlsEnabled "true" }}
@@ -131,6 +291,11 @@ spec:
             - mountPath: /app/config/request-limits
               name: kubeslice-api-gw-request-limits
           {{- end }}
+          {{- if (.Values.kubeslice.apigw.vllmRouter | default dict).endpointCAConfigMap }}
+            - mountPath: /etc/egs-endpoint-ca
+              name: egs-endpoint-ca
+              readOnly: true
+          {{- end }}
       {{- if include "global.imagePullSecretsWithFallback" . }}
       imagePullSecrets:
 {{ include "global.imagePullSecretsWithFallback" . | indent 8 }}
@@ -143,6 +308,11 @@ spec:
       serviceAccount: kubeslice-api-gw
       serviceAccountName: kubeslice-api-gw
       volumes:
+      {{- if (.Values.kubeslice.apigw.vllmRouter | default dict).endpointCAConfigMap }}
+        - name: egs-endpoint-ca
+          configMap:
+            name: {{ .Values.kubeslice.apigw.vllmRouter.endpointCAConfigMap | quote }}
+      {{- end }}
         - name: oidc-secrets
           secret:
             secretName: kubeslice-ui-oidc

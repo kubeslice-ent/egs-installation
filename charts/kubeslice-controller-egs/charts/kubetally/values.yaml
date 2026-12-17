@@ -1,10 +1,13 @@
 # Global values are automatically inherited from parent chart
 # No need to duplicate them here - they come from the main values.yaml
 # Only define global values here if you need subchart-specific overrides
+dev:
+  imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshadev
+
 kubetally:
   pricingService:
     image: pricing-service
-    tag: 1.14.0
+    tag: 1.15.0-RELEASE-7d3d217d
     imagePullPolicy: IfNotPresent
     labels:
       app: pricing-service
@@ -81,7 +84,23 @@ kubetally:
 
   kubeTallyReport:
     image: kubetally-report
-    tag: 1.14.0
+    serviceAccountName: kubetally-report
+    # BILLING_MODE: "saas" polls GPU Provisioning Requests every 60s and writes
+    # per-minute usage to saas_billing_records (what billing-service reports to
+    # Stripe). "prometheus" runs the legacy chargeback/utilization pipeline instead.
+    billingMode: prometheus
+    # Where LLM token usage per GPR comes from. "workerslicegpr" (default): the totals
+    # kube-aiops-operator publishes on each WorkerSliceGPR. "prometheus": the
+    # kubeslice_controller_llm_* metrics the kubeslice controller exports from the workers' usage
+    # reports, the same way as kubeslice_controller_gpu_utilization, read from the controller's
+    # Prometheus (prometheusEndpoint, default: global.kubeTally.prometheusUrl). since (RFC 3339)
+    # is the first minute recorded that way; without it, recording resumes from the latest stored
+    # minute.
+    tokenUsage:
+      source: workerslicegpr
+      prometheusEndpoint: ""
+      since: ""
+    tag: 1.15.0-RELEASE-8a90773b
     imagePullPolicy: IfNotPresent
     labels:
       app: report-service

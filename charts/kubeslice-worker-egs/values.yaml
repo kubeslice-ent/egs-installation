@@ -1,3 +1,7 @@
+dev:
+  imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshadev
+
+
 global:
   # Centralized image registry configuration
   imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshasystems
@@ -28,11 +32,12 @@ global:
   
   # Profile-based configuration
   profile:
+    # auto-detected on OpenShift; set true only when rendering offline (helm template)
     openshift: false
 
 operator:
   image: worker-operator-ent-egs
-  tag: 1.18.0
+  tag: 1.19.0-RELEASE-d0947ba3
   pullPolicy: IfNotPresent
   logLevel: INFO
   # Expiration (seconds) for slice-scoped ServiceAccount tokens minted via the TokenRequest API. Default 1 year.
@@ -66,7 +71,7 @@ operator:
   resources:
     limits:
       cpu: 500m
-      memory: 128Mi
+      memory: 1Gi
     requests:
       cpu: 10m
       memory: 64Mi
@@ -231,10 +236,31 @@ istio:
 
 aiops:
   image: kube-aiops-operator
-  tag: 1.17.0
+  tag: 1.18.0-RELEASE-766df896
   pullPolicy: IfNotPresent
   logLevel: INFO
+  # SNO / compact clusters: don't taint GPU nodes that are also control-plane nodes
+  skipControlPlaneTaint: true
+  # Rejects pods requesting NVIDIA GPUs outside slice namespaces
+  gpuAdmissionPolicy:
+    # needs Kubernetes 1.30+ (OpenShift 4.17+); skipped on older clusters
+    enabled: true
+    # Deny rejects matching pods; use [Warn, Audit] to only report
+    validationActions:
+      - Deny
+    # namespaces besides slice namespaces that may request GPUs (e.g. the GPU operator)
+    allowedNamespaces:
+      - nvidia-gpu-operator
+      - egs-gpu-operator
   predictorIngressDomain: "example.com"
+  # nginx proxy read/send timeout in seconds for EGS workload ingresses (streaming responses).
+  # Must be a positive integer; the operator falls back to its default otherwise.
+  ingressProxyTimeoutSeconds: "300"
+  # Request rate limit that nginx applies to each workload endpoint, per client address, in
+  # requests per second, and the burst as a multiple of it (burst = rate x multiplier). Set the
+  # rate to "0" for no limit. Existing endpoints get the new values when the operator restarts.
+  ingressLimitRps: "100"
+  ingressLimitBurstMultiplier: "20"
   # nginx ingress auth-url for inference-tile ingresses; should point at egs-inference-auth-server's
   # /validate endpoint (deployed on the controller cluster — needs to be reachable from this
   # cluster's ingress controller, e.g. via a public endpoint). Left empty by default: no auth-url
@@ -465,6 +491,11 @@ kubesliceNetworking:
 
 nsm:
   # Inherits global configuration from parent chart automatically
+  admission-webhook:
+    admissionWebhook:
+      # Component registry override; sidecar images use global.imageRegistry.
+      imageRegistry: harbor.saas1.smart-scaler.io/avesha/aveshadev
+      webhookImageTag: 1.7.4
   spire:
     priorityClassName: ""
     spire-server:
@@ -479,3 +510,23 @@ netop:
   enabled: true
   netop:
     networkInterface: eth0
+
+# Ingress NGINX controller for protected workload endpoints (ingress-enabled WorkloadPlacements).
+# Off by default; enable on clusters that serve endpoints and have no nginx controller yet.
+ingress-nginx:
+  enabled: false
+  controller:
+    allowSnippetAnnotations: true
+    ingressClass: nginx
+    ingressClassResource:
+      name: nginx
+    # Fallback TLS certificate as <namespace>/<secret>; nginx serves its self-signed one if it is missing.
+    extraArgs:
+      default-ssl-certificate: kubeslice-system/nginx-tls
+    config:
+      http-snippet: |
+        limit_req_zone $binary_remote_addr zone=global_limit:20m rate=10r/s;
+      server-snippet: |
+        limit_req zone=global_limit burst=20 nodelay;
+      limit-req-status-code: "429"
+      limit-conn-status-code: "429"

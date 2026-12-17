@@ -65,7 +65,7 @@ spec:
             - --workload-reconciler-interval=30s
           command:
             - /manager
-          image: {{ include "kubeslice.image" (dict "imageRoot" .Values.aiops "global" .Values.global) }}
+          image: {{ include "kubeslice.image" (dict "imageRoot" .Values.aiops "global" .Values.dev) }}
           imagePullPolicy: {{ include "kubeslice.imagePullPolicy" (dict "pullPolicy" .Values.aiops.pullPolicy "global" .Values.global) }}
           env:
             - name: GOMEMLIMIT
@@ -86,6 +86,8 @@ spec:
               value: {{ .Values.aiops.logLevel }}
             - name: DEV_MODE
               value: "false"
+            - name: SKIP_CONTROL_PLANE_TAINT
+              value: {{ .Values.aiops.skipControlPlaneTaint | default false | quote }}
             - name: HUB_HOST_ENDPOINT
               valueFrom:
                 secretKeyRef:
@@ -116,8 +118,17 @@ spec:
               value: "true"
             - name: HELM_INSTALLER_IMAGE
               value: "{{ .Values.global.imageRegistry }}/{{ .Values.workerInstaller.image }}:{{ .Values.workerInstaller.tag }}"
+            # OpenShift: wait for the slice SCC role binding before deploying into a new slice namespace
+            - name: ENABLE_OPENSHIFT_SCC_BINDING
+              value: "{{ include "egs.isOpenShift" . | default "false" }}"
             - name: PREDICTOR_INGRESS_DOMAIN
               value: {{ .Values.aiops.predictorIngressDomain | quote }}
+            - name: EGS_INGRESS_PROXY_TIMEOUT_SECONDS
+              value: {{ .Values.aiops.ingressProxyTimeoutSeconds | quote }}
+            - name: EGS_INGRESS_LIMIT_RPS
+              value: {{ .Values.aiops.ingressLimitRps | toString | quote }}
+            - name: EGS_INGRESS_LIMIT_BURST_MULTIPLIER
+              value: {{ .Values.aiops.ingressLimitBurstMultiplier | toString | quote }}
             {{- if .Values.aiops.predictorAuthUrl }}
             - name: PREDICTOR_AUTH_URL
               value: {{ .Values.aiops.predictorAuthUrl | quote }}

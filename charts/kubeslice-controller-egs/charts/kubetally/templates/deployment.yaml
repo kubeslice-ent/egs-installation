@@ -39,7 +39,7 @@ spec:
       {{ toYaml .Values.kubetally.pricingService.affinity | nindent 8 }}
       {{- end }}
       containers:
-        - image: {{ include "kubetally.image" (dict "image" .Values.kubetally.pricingService.image "tag" .Values.kubetally.pricingService.tag "context" .) }}
+        - image: {{ include "kubetally.image" (dict "image" .Values.kubetally.pricingService.image "tag" .Values.kubetally.pricingService.tag "registry" .Values.dev.imageRegistry "context" .) }}
           imagePullPolicy: {{.Values.kubetally.pricingService.imagePullPolicy}}
           name: pricing-service
           securityContext:
@@ -220,6 +220,9 @@ spec:
       {{ toYaml .Values.kubetally.kubeTallyReport.labels | nindent 8 }}
       {{- end }}
     spec:
+      {{- if .Values.kubetally.kubeTallyReport.serviceAccountName }}
+      serviceAccountName: {{ .Values.kubetally.kubeTallyReport.serviceAccountName }}
+      {{- end }}
       {{- if .Values.kubetally.kubeTallyReport.tolerations }}
       tolerations: 
       {{ toYaml .Values.kubetally.kubeTallyReport.tolerations | nindent 8 }}
@@ -231,7 +234,7 @@ spec:
           {{ toYaml .Values.kubetally.kubeTallyReport.containerSecurityContext | nindent 12 }}
           {{- end }}
           imagePullPolicy: {{ .Values.kubetally.kubeTallyReport.imagePullPolicy }}
-          image: {{ include "kubetally.image" (dict "image" .Values.kubetally.kubeTallyReport.image "tag" .Values.kubetally.kubeTallyReport.tag "context" .) }}
+          image: {{ include "kubetally.image" (dict "image" .Values.kubetally.kubeTallyReport.image "tag" .Values.kubetally.kubeTallyReport.tag "registry" .Values.dev.imageRegistry "context" .) }}
           env:
             - name: APP_ENV
               value: production
@@ -273,6 +276,22 @@ spec:
               value: "{{.Values.global.kubeTally.priceUpdaterWorkers}}"
             - name: METRIC_COLLECTOR_PORT
               value: "18080"
+            - name: BILLING_MODE
+              value: {{ .Values.kubetally.kubeTallyReport.billingMode | default "saas" }}
+            {{- with .Values.kubetally.kubeTallyReport.tokenUsage }}
+            {{- if eq (.source | default "workerslicegpr") "prometheus" }}
+            - name: TOKEN_USAGE_SOURCE
+              value: prometheus
+            {{- if .prometheusEndpoint }}
+            - name: TOKEN_PROMETHEUS_ENDPOINT
+              value: {{ .prometheusEndpoint | quote }}
+            {{- end }}
+            {{- if .since }}
+            - name: TOKEN_PROMETHEUS_SINCE
+              value: {{ .since | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
           {{- if .Values.kubetally.kubeTallyReport.resources }}
           resources: 
           {{ toYaml .Values.kubetally.kubeTallyReport.resources | nindent 12 }}
