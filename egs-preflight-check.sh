@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Define the script version
-SCRIPT_VERSION="1.18.1"
+SCRIPT_VERSION="1.19.0"
 
 # Global Configuration and Constants
 readonly MAX_TIMEOUT=30
