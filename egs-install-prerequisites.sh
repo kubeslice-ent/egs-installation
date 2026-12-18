@@ -1699,40 +1699,75 @@ merge_inline_values() {
     echo "$combined_values_file"
 }
 
-# Prints the lock keys of a run with this config (see egs_lock_acquire): its directory, and the
-# cluster of the global context and of each component in the sections named.
-config_lock_keys() {
-    local yaml_file=$1 section type count i path use_global kubeconfig context resolved_kubeconfig resolved_context
+# Separates the fields of the records below (config entries, kubeconfig and context pairs): a control
+# character, so no value in the config (a name, a kubeconfig path, a context) can contain it.
+EGS_FS=$'\x1f'
+
+# One line per entry of the config sections named, all read with a single yq call, the fields
+# separated by EGS_FS: section, name, use_global_kubeconfig, kubeconfig, kubecontext, skip_installation.
+# A section that is a map (kubeslice_controller_egs, kubeslice_ui_egs) is one entry. A field that is
+# not set gives an empty value; a section that is missing or empty gives no line.
+config_cluster_entries() {
+    local yaml_file=$1 section fields expr=""
     shift
-    echo "directory $BASE_PATH"
-    egs_cluster_lock_key "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT"
     for section in "$@"; do
-        type=$(yq e ".$section | type" "$yaml_file")
-        case "$type" in
-        '!!seq') count=$(yq e ".$section | length" "$yaml_file") ;;
-        '!!map') count=1 ;;
-        *) continue ;;
-        esac
-        for ((i = 0; i < count; i++)); do
-            path=".$section"
-            if [ "$type" = '!!seq' ]; then
-                path=".${section}[$i]"
-            fi
-            use_global=$(yq e "$path.use_global_kubeconfig" "$yaml_file")
-            if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
-                use_global="true"
-            fi
-            kubeconfig=$(yq e "$path.kubeconfig // \"\"" "$yaml_file")
-            context=$(yq e "$path.kubecontext // \"\"" "$yaml_file")
-            resolved_kubeconfig=""
-            resolved_context=""
-            read -r resolved_kubeconfig resolved_context < <(kubeaccess_precheck "lock" "$use_global" \
-                "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$kubeconfig" "$context" false 2>/dev/null) || true
-            if [ -n "$resolved_kubeconfig" ]; then
-                egs_cluster_lock_key "$resolved_kubeconfig" "$resolved_context"
-            fi
-        done
+        fields="[\"$section\", (.name // .appname // \"\"), .use_global_kubeconfig, (.kubeconfig // \"\"), (.kubecontext // \"\"), .skip_installation] | join(strenv(EGS_FS))"
+        expr+="${expr:+, }(.$section | select(tag == \"!!seq\") | .[] | $fields), (.$section | select(tag == \"!!map\") | $fields)"
     done
+    EGS_FS="$EGS_FS" yq e "$expr" "$yaml_file" | grep -v '^[[:space:]]*$' || true
+}
+
+# The kubeconfig and context that kubeaccess_precheck picks for a component, worked out once per
+# (use_global_kubeconfig, kubeconfig, kubecontext) and kept for the run. Sets RESOLVED_KUBECONFIG and
+# RESOLVED_CONTEXT, both empty when the kubeconfig or context set in the config does not work. Call
+# it as a command, not inside $(...), so that the answer is kept in this shell.
+declare -A EGS_RESOLVED=()
+resolve_cluster() {
+    local use_global=$1 kubeconfig=$2 kubecontext=$3 key resolved_kubeconfig="" resolved_context=""
+    if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
+        use_global="true"
+    fi
+    if [ "$kubeconfig" = "null" ]; then
+        kubeconfig=""
+    fi
+    if [ "$kubecontext" = "null" ]; then
+        kubecontext=""
+    fi
+    key="$use_global$EGS_FS$kubeconfig$EGS_FS$kubecontext"
+    if [ -z "${EGS_RESOLVED[$key]+set}" ]; then
+        read -r resolved_kubeconfig resolved_context < <(kubeaccess_precheck "cluster" "$use_global" \
+            "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
+        EGS_RESOLVED[$key]="$resolved_kubeconfig$EGS_FS$resolved_context"
+    fi
+    RESOLVED_KUBECONFIG=${EGS_RESOLVED[$key]%%"$EGS_FS"*}
+    RESOLVED_CONTEXT=${EGS_RESOLVED[$key]#*"$EGS_FS"}
+}
+
+# The locks a run takes (see egs_lock_acquire): its directory, the global cluster, and the cluster of
+# every entry in the config sections named, whether or not this run uses that entry. Sets
+# EGS_LOCK_KEYS. Call it as a command, so that the clusters it works out stay known for the run.
+config_lock_keys() {
+    local yaml_file=$1 use_global kubeconfig kubecontext pair key
+    local -A pair_seen=()
+    shift
+    EGS_LOCK_KEYS=("directory $BASE_PATH")
+    pair_seen["$GLOBAL_KUBECONFIG$EGS_FS$GLOBAL_KUBECONTEXT"]=1
+    key=$(egs_cluster_lock_key "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT") || true
+    if [ -n "$key" ]; then
+        EGS_LOCK_KEYS+=("$key")
+    fi
+    while IFS=$EGS_FS read -r _ _ use_global kubeconfig kubecontext _; do
+        resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+        pair="$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT"
+        if [ -z "$RESOLVED_KUBECONFIG" ] || [ -n "${pair_seen[$pair]+set}" ]; then
+            continue
+        fi
+        pair_seen[$pair]=1
+        key=$(egs_cluster_lock_key "$RESOLVED_KUBECONFIG" "$RESOLVED_CONTEXT") || true
+        if [ -n "$key" ]; then
+            EGS_LOCK_KEYS+=("$key")
+        fi
+    done < <(config_cluster_entries "$yaml_file" "$@")
 }
 
 # Initialize skip flags with default values
@@ -1795,7 +1830,7 @@ if [ -n "$EGS_INPUT_YAML" ]; then
         echo "🔍 Calling validate_paths..."
         validate_paths
         # One run at a time per cluster and per directory.
-        mapfile -t EGS_LOCK_KEYS < <(config_lock_keys "$EGS_INPUT_YAML" additional_apps manifests commands)
+        config_lock_keys "$EGS_INPUT_YAML" additional_apps manifests commands
         egs_lock_acquire "${EGS_LOCK_KEYS[@]}"
     else
         echo "❌ yq command not found. Please install yq to use the --input-yaml option."

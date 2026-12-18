@@ -2954,25 +2954,50 @@ endpoint_setting_unset() {
     return 1
 }
 
-# Whether a cluster answers: one request (GET /version, which needs no API discovery), asked once
-# per cluster and kept for the rest of the run. A cluster that does not answer then costs
-# EGS_CONNECT_TIMEOUT once, instead of the 5 tries of each kubectl get that would follow it. Call
-# it as a command (as in "if cluster_reachable ...; then"), not inside $(...): the answer is kept
-# in this shell only. An account that may not read /version is told "Forbidden": the cluster
-# answered.
+# Whether clusters answer: one request each (GET /version, which needs no API discovery) that gives up
+# after EGS_CONNECT_TIMEOUT. clusters_probe asks the clusters given (as kubeconfig EGS_FS context) all at
+# the same time, so the ones that do not answer cost EGS_CONNECT_TIMEOUT once in all, not once each.
+# Each answer is kept for the rest of the run in CLUSTER_ACCESS_ERROR: empty when the cluster answers,
+# otherwise the last line kubectl printed. An account that may not read /version is told "Forbidden":
+# the cluster answered. Call clusters_probe and cluster_reachable as commands (as in "if
+# cluster_reachable ...; then"), not inside $(...): the answers are kept in this shell only.
 declare -A CLUSTER_ACCESS_ERROR=()
-cluster_reachable() {
-    local key="$1|$2" out
-    if [ -z "${CLUSTER_ACCESS_ERROR[$key]+set}" ]; then
-        if out=$(kubectl --kubeconfig "$1" --context "$2" --request-timeout="$EGS_CONNECT_TIMEOUT" \
-            get --raw /version 2>&1 >/dev/null) || [[ "$out" == *"(Forbidden)"* ]]; then
-            CLUSTER_ACCESS_ERROR[$key]=""
-        else
-            out=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1)
-            CLUSTER_ACCESS_ERROR[$key]="${out:-no answer}"
+clusters_probe() {
+    local pair i rc message
+    local -a todo=()
+    for pair in "$@"; do
+        if [ -z "${CLUSTER_ACCESS_ERROR[$pair]+set}" ]; then
+            CLUSTER_ACCESS_ERROR[$pair]="no answer"
+            todo+=("$pair")
         fi
+    done
+    if [ "${#todo[@]}" -eq 0 ]; then
+        return 0
     fi
-    [ -z "${CLUSTER_ACCESS_ERROR[$key]}" ]
+    while read -r i rc message; do
+        if [ "$rc" = "0" ]; then
+            CLUSTER_ACCESS_ERROR[${todo[$i]}]=""
+        else
+            CLUSTER_ACCESS_ERROR[${todo[$i]}]="${message:-no answer}"
+        fi
+    done < <(
+        for i in "${!todo[@]}"; do
+            (
+                rc=0
+                message=$(kubectl --kubeconfig "${todo[$i]%%"$EGS_FS"*}" --context "${todo[$i]#*"$EGS_FS"}" \
+                    --request-timeout="$EGS_CONNECT_TIMEOUT" get --raw /version 2>&1 >/dev/null) || rc=$?
+                if [[ "$message" == *"(Forbidden)"* ]]; then
+                    rc=0
+                fi
+                printf '%s %s %s\n' "$i" "$rc" "$(printf '%s\n' "$message" | grep -v '^[[:space:]]*$' | tail -n 1)"
+            ) &
+        done
+        wait
+    )
+}
+cluster_reachable() {
+    clusters_probe "$1$EGS_FS$2"
+    [ -z "${CLUSTER_ACCESS_ERROR[$1$EGS_FS$2]}" ]
 }
 
 # Prints the OpenShift apps domain of a cluster (apps.<cluster>.<base domain>). Prints nothing on
@@ -3040,11 +3065,11 @@ derive_workload_endpoint_settings() {
             auth_route_found="true"
         fi
     fi
-    read -r ctrl_kubeconfig ctrl_context < <(kubeaccess_precheck "workload endpoint settings" \
-        "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
-        "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT" false 2>/dev/null) || true
+    resolve_cluster "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT"
+    ctrl_kubeconfig=$RESOLVED_KUBECONFIG
+    ctrl_context=$RESOLVED_CONTEXT
     if [ -n "$ctrl_kubeconfig" ] && [ -n "$ctrl_context" ] && ! cluster_reachable "$ctrl_kubeconfig" "$ctrl_context"; then
-        echo "⚠️  Controller cluster (context $ctrl_context): no access, nothing read from it: ${CLUSTER_ACCESS_ERROR[$ctrl_kubeconfig|$ctrl_context]}"
+        echo "⚠️  Controller cluster (context $ctrl_context): no access, nothing read from it: ${CLUSTER_ACCESS_ERROR[$ctrl_kubeconfig$EGS_FS$ctrl_context]}"
     elif [ -n "$ctrl_kubeconfig" ] && [ -n "$ctrl_context" ]; then
         ctrl_apps_domain=$(openshift_apps_domain "$ctrl_kubeconfig" "$ctrl_context")
         if [ -n "$ctrl_apps_domain" ] && [ -z "$auth_url" ]; then
@@ -3077,11 +3102,11 @@ derive_workload_endpoint_settings() {
         kubecontext=$(yq e ".kubeslice_worker_egs[$i].kubecontext" "$yaml_file")
 
         local worker_kubeconfig="" worker_context="" apps_domain="" route_domain=""
-        read -r worker_kubeconfig worker_context < <(kubeaccess_precheck "workload endpoint settings: $name" \
-            "$use_global" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
-            "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
+        resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+        worker_kubeconfig=$RESOLVED_KUBECONFIG
+        worker_context=$RESOLVED_CONTEXT
         if [ -n "$worker_kubeconfig" ] && [ -n "$worker_context" ] && ! cluster_reachable "$worker_kubeconfig" "$worker_context"; then
-            echo "⚠️  $name (context $worker_context): no access, nothing read from the cluster: ${CLUSTER_ACCESS_ERROR[$worker_kubeconfig|$worker_context]}"
+            echo "⚠️  $name (context $worker_context): no access, nothing read from the cluster: ${CLUSTER_ACCESS_ERROR[$worker_kubeconfig$EGS_FS$worker_context]}"
         elif [ -n "$worker_kubeconfig" ] && [ -n "$worker_context" ]; then
             apps_domain=$(openshift_apps_domain "$worker_kubeconfig" "$worker_context")
             if [ -n "$apps_domain" ]; then
@@ -3270,9 +3295,9 @@ apply_inference_auth_ingress() {
     echo "-----------------------------------------"
     echo "🔧 Inference auth server: Ingress $INFERENCE_AUTH_INGRESS_NAME for https://$host/validate"
     local kubeconfig="" context=""
-    read -r kubeconfig context < <(kubeaccess_precheck "inference auth server Ingress" \
-        "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
-        "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT" false 2>/dev/null) || true
+    resolve_cluster "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT"
+    kubeconfig=$RESOLVED_KUBECONFIG
+    context=$RESOLVED_CONTEXT
     if [ -z "$kubeconfig" ] || [ -z "$context" ]; then
         ENDPOINT_SETUP_NOTES+=("The Ingress for the inference auth server was not created: the kubeconfig or context of the controller cluster in the config does not work.")
         print_endpoint_setup_notes
@@ -3349,66 +3374,82 @@ preflight_fail() {
 # clusters, prepares worker values or creates the auth server Ingress; the UI cluster when it
 # installs the UI; each worker cluster it installs. One line per cluster, naming what it is for.
 preflight_clusters() {
-    local yaml_file=$1 count i name skip use_global kubeconfig kubecontext component key
-    local resolved_kubeconfig resolved_context
+    local yaml_file=$1 name use_global kubeconfig kubecontext skip component key index=0
     local -a components=() order=()
-    local -A used_for=() cluster_kubeconfig=() cluster_context=()
+    local -A used_for=()
     if { [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$SKIP_CONTROLLER_INSTALL" != "true" ] &&
         [ "$KUBESLICE_CONTROLLER_SKIP_INSTALLATION" != "true" ]; } ||
         { [ "$ENABLE_PROJECT_CREATION" = "true" ] && [ "$SKIP_PROJECT_CREATION" != "true" ]; } ||
         { [ "$ENABLE_CLUSTER_REGISTRATION" = "true" ] && [ "$SKIP_CLUSTER_REGISTRATION" != "true" ]; } ||
         { [ "$ENABLE_PREPARE_WORKER_VALUES_FILE" = "true" ] && [ "$SKIP_PREPARE_WORKER_VALUES" != "true" ]; } ||
         auth_ingress_enabled "$yaml_file"; then
-        components+=("controller|$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG|$KUBESLICE_CONTROLLER_KUBECONFIG|$KUBESLICE_CONTROLLER_KUBECONTEXT")
+        components+=("controller$EGS_FS$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG$EGS_FS$KUBESLICE_CONTROLLER_KUBECONFIG$EGS_FS$KUBESLICE_CONTROLLER_KUBECONTEXT")
     fi
     if [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$SKIP_UI_INSTALL" != "true" ] &&
         [ "$KUBESLICE_UI_SKIP_INSTALLATION" != "true" ]; then
-        components+=("UI|$KUBESLICE_UI_USE_GLOBAL_KUBECONFIG|$KUBESLICE_UI_KUBECONFIG|$KUBESLICE_UI_KUBECONTEXT")
+        components+=("UI$EGS_FS$KUBESLICE_UI_USE_GLOBAL_KUBECONFIG$EGS_FS$KUBESLICE_UI_KUBECONFIG$EGS_FS$KUBESLICE_UI_KUBECONTEXT")
     fi
     if [ "$ENABLE_INSTALL_WORKER" = "true" ] && [ "$SKIP_WORKER_INSTALL" != "true" ]; then
-        count=$(yq e '.kubeslice_worker_egs | length' "$yaml_file")
-        for ((i = 0; i < count; i++)); do
-            skip=$(yq e ".kubeslice_worker_egs[$i].skip_installation" "$yaml_file")
-            if [ "$skip" = "true" ]; then
-                continue
+        while IFS=$EGS_FS read -r _ name use_global kubeconfig kubecontext skip; do
+            index=$((index + 1))
+            if [ "$skip" != "true" ]; then
+                components+=("${name:-kubeslice_worker_egs[$((index - 1))]}$EGS_FS$use_global$EGS_FS$kubeconfig$EGS_FS$kubecontext")
             fi
-            name=$(yq e ".kubeslice_worker_egs[$i].name" "$yaml_file")
-            use_global=$(yq e ".kubeslice_worker_egs[$i].use_global_kubeconfig" "$yaml_file")
-            if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
-                use_global="true"
-            fi
-            kubeconfig=$(yq e ".kubeslice_worker_egs[$i].kubeconfig" "$yaml_file")
-            kubecontext=$(yq e ".kubeslice_worker_egs[$i].kubecontext" "$yaml_file")
-            components+=("$name|$use_global|$kubeconfig|$kubecontext")
-        done
+        done < <(config_cluster_entries "$yaml_file" kubeslice_worker_egs)
     fi
 
     for component in "${components[@]}"; do
-        IFS='|' read -r name use_global kubeconfig kubecontext <<<"$component"
-        resolved_kubeconfig=""
-        resolved_context=""
-        read -r resolved_kubeconfig resolved_context < <(kubeaccess_precheck "cluster access: $name" \
-            "$use_global" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
-        if [ -z "$resolved_kubeconfig" ] || [ -z "$resolved_context" ]; then
+        IFS=$EGS_FS read -r name use_global kubeconfig kubecontext <<<"$component"
+        resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+        if [ -z "$RESOLVED_KUBECONFIG" ] || [ -z "$RESOLVED_CONTEXT" ]; then
             preflight_fail access "$name: the kubeconfig or context set for it in the config does not work (the context must be in the kubeconfig file)."
             continue
         fi
-        key="$resolved_kubeconfig|$resolved_context"
+        key="$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT"
         if [ -z "${used_for[$key]+set}" ]; then
             order+=("$key")
-            cluster_kubeconfig[$key]="$resolved_kubeconfig"
-            cluster_context[$key]="$resolved_context"
         fi
         used_for[$key]="${used_for[$key]:+${used_for[$key]}, }$name"
     done
 
+    clusters_probe "${order[@]}"
     for key in "${order[@]}"; do
-        if cluster_reachable "${cluster_kubeconfig[$key]}" "${cluster_context[$key]}"; then
-            echo "✔️ Cluster of context ${cluster_context[$key]} answers (${used_for[$key]})"
+        if [ -z "${CLUSTER_ACCESS_ERROR[$key]}" ]; then
+            echo "✔️ Cluster of context ${key#*"$EGS_FS"} answers (${used_for[$key]})"
         else
-            preflight_fail access "No access to the cluster of context ${cluster_context[$key]} ($(get_api_server_url "${cluster_kubeconfig[$key]}" "${cluster_context[$key]}" 2>/dev/null)), used for ${used_for[$key]}: ${CLUSTER_ACCESS_ERROR[$key]}"
+            preflight_fail access "No access to the cluster of context ${key#*"$EGS_FS"} ($(get_api_server_url "${key%%"$EGS_FS"*}" "${key#*"$EGS_FS"}" 2>/dev/null)), used for ${used_for[$key]}: ${CLUSTER_ACCESS_ERROR[$key]}"
         fi
     done
+}
+
+# Asks, all at the same time, every cluster that the workload endpoint settings and the preflight
+# checks read (see clusters_probe): the controller cluster, the UI cluster when this run installs the
+# UI, and each worker cluster. The lookups that follow use the answers.
+preflight_probe_clusters() {
+    local yaml_file=$1 use_global kubeconfig kubecontext skip
+    local -a pairs=()
+    resolve_cluster "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" \
+        "$KUBESLICE_CONTROLLER_KUBECONTEXT"
+    if [ -n "$RESOLVED_KUBECONFIG" ]; then
+        pairs+=("$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT")
+    fi
+    if [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$SKIP_UI_INSTALL" != "true" ] &&
+        [ "$KUBESLICE_UI_SKIP_INSTALLATION" != "true" ]; then
+        resolve_cluster "$KUBESLICE_UI_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_UI_KUBECONFIG" "$KUBESLICE_UI_KUBECONTEXT"
+        if [ -n "$RESOLVED_KUBECONFIG" ]; then
+            pairs+=("$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT")
+        fi
+    fi
+    while IFS=$EGS_FS read -r _ _ use_global kubeconfig kubecontext skip; do
+        if [ "$skip" = "true" ]; then
+            continue
+        fi
+        resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+        if [ -n "$RESOLVED_KUBECONFIG" ]; then
+            pairs+=("$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT")
+        fi
+    done < <(config_cluster_entries "$yaml_file" kubeslice_worker_egs)
+    clusters_probe "${pairs[@]}"
 }
 
 # Prints "found", "missing" or the error, for an IngressClass on a cluster.
@@ -3469,9 +3510,9 @@ preflight_license() {
     fi
 
     local namespace="$KUBESLICE_CONTROLLER_NAMESPACE" kubeconfig="" context="" out expiration
-    read -r kubeconfig context < <(kubeaccess_precheck "license check" \
-        "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
-        "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT" false 2>/dev/null) || true
+    resolve_cluster "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT"
+    kubeconfig=$RESOLVED_KUBECONFIG
+    context=$RESOLVED_CONTEXT
     if [ -z "$kubeconfig" ] || [ -z "$context" ] || ! cluster_reachable "$kubeconfig" "$context"; then
         return 0 # reported by the cluster access check
     fi
@@ -3536,9 +3577,9 @@ preflight_endpoints() {
             kubeconfig=$(yq e ".kubeslice_worker_egs[$i].kubeconfig" "$yaml_file")
             kubecontext=$(yq e ".kubeslice_worker_egs[$i].kubecontext" "$yaml_file")
             local worker_kubeconfig="" worker_context="" state
-            read -r worker_kubeconfig worker_context < <(kubeaccess_precheck "ingress class check: $name" \
-                "$use_global" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
-                "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
+            resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+            worker_kubeconfig=$RESOLVED_KUBECONFIG
+            worker_context=$RESOLVED_CONTEXT
             if [ -z "$worker_kubeconfig" ] || [ -z "$worker_context" ] ||
                 ! cluster_reachable "$worker_kubeconfig" "$worker_context"; then
                 continue # reported by the cluster access check
@@ -3589,9 +3630,9 @@ preflight_endpoints() {
             preflight_fail endpoint "kubeslice_controller_egs.inference_auth_ingress.tls_secret is not a valid name: \"$tls\"."
         fi
         local ctrl_kubeconfig="" ctrl_context="" state others other
-        read -r ctrl_kubeconfig ctrl_context < <(kubeaccess_precheck "ingress class check: controller" \
-            "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
-            "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT" false 2>/dev/null) || true
+        resolve_cluster "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT"
+        ctrl_kubeconfig=$RESOLVED_KUBECONFIG
+        ctrl_context=$RESOLVED_CONTEXT
         if [ -z "$ctrl_kubeconfig" ] || [ -z "$ctrl_context" ] || ! cluster_reachable "$ctrl_kubeconfig" "$ctrl_context"; then
             return 0 # reported by the cluster access check
         fi
@@ -3656,40 +3697,75 @@ run_preflight_checks() {
     echo "-----------------------------------------"
 }
 
-# Prints the lock keys of a run with this config (see egs_lock_acquire): its directory, and the
-# cluster of the global context and of each component in the sections named.
-config_lock_keys() {
-    local yaml_file=$1 section type count i path use_global kubeconfig context resolved_kubeconfig resolved_context
+# Separates the fields of the records below (config entries, kubeconfig and context pairs): a control
+# character, so no value in the config (a name, a kubeconfig path, a context) can contain it.
+EGS_FS=$'\x1f'
+
+# One line per entry of the config sections named, all read with a single yq call, the fields
+# separated by EGS_FS: section, name, use_global_kubeconfig, kubeconfig, kubecontext, skip_installation.
+# A section that is a map (kubeslice_controller_egs, kubeslice_ui_egs) is one entry. A field that is
+# not set gives an empty value; a section that is missing or empty gives no line.
+config_cluster_entries() {
+    local yaml_file=$1 section fields expr=""
     shift
-    echo "directory $BASE_PATH"
-    egs_cluster_lock_key "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT"
     for section in "$@"; do
-        type=$(yq e ".$section | type" "$yaml_file")
-        case "$type" in
-        '!!seq') count=$(yq e ".$section | length" "$yaml_file") ;;
-        '!!map') count=1 ;;
-        *) continue ;;
-        esac
-        for ((i = 0; i < count; i++)); do
-            path=".$section"
-            if [ "$type" = '!!seq' ]; then
-                path=".${section}[$i]"
-            fi
-            use_global=$(yq e "$path.use_global_kubeconfig" "$yaml_file")
-            if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
-                use_global="true"
-            fi
-            kubeconfig=$(yq e "$path.kubeconfig // \"\"" "$yaml_file")
-            context=$(yq e "$path.kubecontext // \"\"" "$yaml_file")
-            resolved_kubeconfig=""
-            resolved_context=""
-            read -r resolved_kubeconfig resolved_context < <(kubeaccess_precheck "lock" "$use_global" \
-                "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$kubeconfig" "$context" false 2>/dev/null) || true
-            if [ -n "$resolved_kubeconfig" ]; then
-                egs_cluster_lock_key "$resolved_kubeconfig" "$resolved_context"
-            fi
-        done
+        fields="[\"$section\", (.name // .appname // \"\"), .use_global_kubeconfig, (.kubeconfig // \"\"), (.kubecontext // \"\"), .skip_installation] | join(strenv(EGS_FS))"
+        expr+="${expr:+, }(.$section | select(tag == \"!!seq\") | .[] | $fields), (.$section | select(tag == \"!!map\") | $fields)"
     done
+    EGS_FS="$EGS_FS" yq e "$expr" "$yaml_file" | grep -v '^[[:space:]]*$' || true
+}
+
+# The kubeconfig and context that kubeaccess_precheck picks for a component, worked out once per
+# (use_global_kubeconfig, kubeconfig, kubecontext) and kept for the run. Sets RESOLVED_KUBECONFIG and
+# RESOLVED_CONTEXT, both empty when the kubeconfig or context set in the config does not work. Call
+# it as a command, not inside $(...), so that the answer is kept in this shell.
+declare -A EGS_RESOLVED=()
+resolve_cluster() {
+    local use_global=$1 kubeconfig=$2 kubecontext=$3 key resolved_kubeconfig="" resolved_context=""
+    if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
+        use_global="true"
+    fi
+    if [ "$kubeconfig" = "null" ]; then
+        kubeconfig=""
+    fi
+    if [ "$kubecontext" = "null" ]; then
+        kubecontext=""
+    fi
+    key="$use_global$EGS_FS$kubeconfig$EGS_FS$kubecontext"
+    if [ -z "${EGS_RESOLVED[$key]+set}" ]; then
+        read -r resolved_kubeconfig resolved_context < <(kubeaccess_precheck "cluster" "$use_global" \
+            "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
+        EGS_RESOLVED[$key]="$resolved_kubeconfig$EGS_FS$resolved_context"
+    fi
+    RESOLVED_KUBECONFIG=${EGS_RESOLVED[$key]%%"$EGS_FS"*}
+    RESOLVED_CONTEXT=${EGS_RESOLVED[$key]#*"$EGS_FS"}
+}
+
+# The locks a run takes (see egs_lock_acquire): its directory, the global cluster, and the cluster of
+# every entry in the config sections named, whether or not this run uses that entry. Sets
+# EGS_LOCK_KEYS. Call it as a command, so that the clusters it works out stay known for the run.
+config_lock_keys() {
+    local yaml_file=$1 use_global kubeconfig kubecontext pair key
+    local -A pair_seen=()
+    shift
+    EGS_LOCK_KEYS=("directory $BASE_PATH")
+    pair_seen["$GLOBAL_KUBECONFIG$EGS_FS$GLOBAL_KUBECONTEXT"]=1
+    key=$(egs_cluster_lock_key "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT") || true
+    if [ -n "$key" ]; then
+        EGS_LOCK_KEYS+=("$key")
+    fi
+    while IFS=$EGS_FS read -r _ _ use_global kubeconfig kubecontext _; do
+        resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+        pair="$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT"
+        if [ -z "$RESOLVED_KUBECONFIG" ] || [ -n "${pair_seen[$pair]+set}" ]; then
+            continue
+        fi
+        pair_seen[$pair]=1
+        key=$(egs_cluster_lock_key "$RESOLVED_KUBECONFIG" "$RESOLVED_CONTEXT") || true
+        if [ -n "$key" ]; then
+            EGS_LOCK_KEYS+=("$key")
+        fi
+    done < <(config_cluster_entries "$yaml_file" "$@")
 }
 
 # Initialize skip flags with default values
@@ -3798,10 +3874,11 @@ if [ -n "$EGS_INPUT_YAML" ]; then
         if [ "$PREFLIGHT_ONLY" = "true" ]; then
             egs_lock_acquire "directory $BASE_PATH"
         else
-            mapfile -t EGS_LOCK_KEYS < <(config_lock_keys "$EGS_INPUT_YAML" \
-                kubeslice_controller_egs kubeslice_ui_egs kubeslice_worker_egs)
+            config_lock_keys "$EGS_INPUT_YAML" kubeslice_controller_egs kubeslice_ui_egs kubeslice_worker_egs
             egs_lock_acquire "${EGS_LOCK_KEYS[@]}"
         fi
+        # Ask every cluster the next two steps read, all at the same time.
+        preflight_probe_clusters "$EGS_INPUT_YAML"
         # The config ships with placeholder endpoint settings. Fill them in from the clusters
         # where that is possible, and say what is still to do.
         derive_workload_endpoint_settings "$EGS_INPUT_YAML"

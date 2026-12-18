@@ -640,8 +640,9 @@ the end of the summary. Before installing anything it runs the checks of the
 
 One run at a time per cluster: a run of the installers or of `egs-uninstall.sh` stops when another
 run on this machine is working on one of its clusters, or in the same directory; runs on other
-clusters go ahead ([details](docs/Quick-Install-README.md#preflight-checks)). A cluster that does not
-answer is reported after `EGS_CONNECT_TIMEOUT` (default `10s`; set it higher for slow links).
+clusters go ahead ([details](docs/Quick-Install-README.md#preflight-checks)). The preflight asks the
+clusters all at the same time, so the ones that do not answer are reported together after
+`EGS_CONNECT_TIMEOUT` (default `10s`; set it higher for slow links).
 
 To upgrade an existing installation with `helm`, and to deploy an AI gateway
 and a model with a service profile, follow the
@@ -850,11 +851,11 @@ cluster_registration:
 ./egs-uninstall.sh --input-yaml egs-installer-config.yaml
 ```
 
-Before it deletes anything, the uninstall asks each cluster it works on once (one request, given up
-after `EGS_CONNECT_TIMEOUT`, default `10s`). If one does not answer or does not accept the
-credentials, it stops with a list and nothing is deleted. To uninstall without a cluster that is gone
-for good, remove its entries from the config, or skip the part that uses it with its `--skip-...`
-option (`./egs-uninstall.sh --help` lists them). The global cluster is always used.
+Before it deletes anything, the uninstall asks each cluster it works on once, all at the same time
+(one request each, given up after `EGS_CONNECT_TIMEOUT`, default `10s`). If one does not answer or
+does not accept the credentials, it stops with a list and nothing is deleted. To uninstall without a
+cluster that is gone for good, remove its entries from the config, or skip the part that uses it with
+its `--skip-...` option (`./egs-uninstall.sh --help` lists them). The global cluster is always used.
 
 ---
 

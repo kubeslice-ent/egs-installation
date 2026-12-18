@@ -32,7 +32,7 @@ The EGS Quick Installer provides a **one-command installation** experience for E
 4. **Required Tools**: `yq` (v4.44.2+), `helm` (v3.15.0+), `kubectl` (v1.23.6+), `jq` (v1.6+), `git`
 5. **Not on OpenShift?** Set the workload endpoint values (`aiops.predictorIngressDomain`, `aiops.predictorAuthUrl`, `kubeslice.apigw.workloadEndpointDomain`) yourself, and have ingress-nginx (IngressClass `nginx`) on every worker cluster. The installer reads the values from the cluster on OpenShift only, and **stops before installing anything while one is missing**: see [Workload Endpoint Settings](#workload-endpoint-settings-openshift) and the [Pre-install Checklist](../README.md#-pre-install-checklist). Not using workload endpoints? Add `--skip-endpoint-check`.
    - The installer checks these **up front and aborts before downloading anything** if `git`, `kubectl`, `yq`, or `jq` is missing.
-   - Reliable `yq` install (avoids snap's `/tmp` confinement): `curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq`
+   - Reliable `yq` install (avoids snap's `/tmp` confinement, and its start-up time of about 0.1 s per call: the scripts call `yq` once for each setting they read): `curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq`
 
 ### 📝 Registration Required
 
@@ -556,7 +556,7 @@ and stops with a list of what is missing:
 
 | Check | Fails when |
 |-------|------------|
-| Cluster access | A cluster the run works on does not answer or does not accept the credentials, or its kubeconfig or context in the config does not work. Each cluster is asked once (one request, `EGS_CONNECT_TIMEOUT`), and the other checks skip a cluster that does not answer. This check cannot be skipped |
+| Cluster access | A cluster the run works on does not answer or does not accept the credentials, or its kubeconfig or context in the config does not work. Each cluster is asked once, all at the same time (one request each, `EGS_CONNECT_TIMEOUT`), and the other checks skip a cluster that does not answer. This check cannot be skipped |
 | License | Secret `egs-license-file` is not in `kubeslice-controller` on the controller cluster. The message gives the cluster fingerprint to request a license with ([EGS License Setup](EGS-License-Setup.md)). An expired license only gives a warning |
 | Workload endpoint settings | `aiops.predictorIngressDomain` or `aiops.predictorAuthUrl` of a worker, or `kubeslice.apigw.workloadEndpointDomain`, is empty or still the `example.com` placeholder (on OpenShift the installer fills them in first) |
 | Ingress class | A worker cluster has no IngressClass `nginx` (unless that worker sets `ingress-nginx.enabled: true`), or the controller cluster has none for the auth server Ingress when `kubeslice_controller_egs.inference_auth_ingress` is enabled |
@@ -577,10 +577,12 @@ run with `--preserve-config` (without it the config is generated again and the e
   cover runs on the same machine only. Two kubeconfigs that reach one cluster through different
   URLs are not seen as the same cluster, and clusters behind one proxy URL count as one. If no run
   is going on and a lock is still there, the message gives the command to remove it.
-- **A cluster that does not answer** is reported after `EGS_CONNECT_TIMEOUT` (default `10s`)
-  instead of the check waiting forever: each connectivity check is a single request. Set it higher
-  for slow links, for example `EGS_CONNECT_TIMEOUT=30s`. `egs-uninstall.sh` makes the same check
-  for each cluster it works on before it deletes anything, and stops if one fails.
+- **Clusters that do not answer** are reported after `EGS_CONNECT_TIMEOUT` (default `10s`) instead
+  of the check waiting forever: each connectivity check is a single request, and the preflight asks
+  the clusters all at the same time, so its wait is the same for one cluster that does not answer or
+  for several. Set it higher for slow links, for example `EGS_CONNECT_TIMEOUT=30s`. `egs-uninstall.sh`
+  makes the same check for each cluster it works on before it deletes anything, and stops if one
+  fails.
 
 ### Using a Local Checkout (`--local-repo`)
 

@@ -2528,127 +2528,188 @@ cleanup_resources_and_webhooks() {
 
 
 
-# Prints the lock keys of a run with this config (see egs_lock_acquire): its directory, and the
-# cluster of the global context and of each component in the sections named.
-config_lock_keys() {
-    local yaml_file=$1 section type count i path use_global kubeconfig context resolved_kubeconfig resolved_context
+# Separates the fields of the records below (config entries, kubeconfig and context pairs): a control
+# character, so no value in the config (a name, a kubeconfig path, a context) can contain it.
+EGS_FS=$'\x1f'
+
+# One line per entry of the config sections named, all read with a single yq call, the fields
+# separated by EGS_FS: section, name, use_global_kubeconfig, kubeconfig, kubecontext, skip_installation.
+# A section that is a map (kubeslice_controller_egs, kubeslice_ui_egs) is one entry. A field that is
+# not set gives an empty value; a section that is missing or empty gives no line.
+config_cluster_entries() {
+    local yaml_file=$1 section fields expr=""
     shift
-    echo "directory $BASE_PATH"
-    egs_cluster_lock_key "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT"
     for section in "$@"; do
-        type=$(yq e ".$section | type" "$yaml_file")
-        case "$type" in
-        '!!seq') count=$(yq e ".$section | length" "$yaml_file") ;;
-        '!!map') count=1 ;;
-        *) continue ;;
-        esac
-        for ((i = 0; i < count; i++)); do
-            path=".$section"
-            if [ "$type" = '!!seq' ]; then
-                path=".${section}[$i]"
-            fi
-            use_global=$(yq e "$path.use_global_kubeconfig" "$yaml_file")
-            if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
-                use_global="true"
-            fi
-            kubeconfig=$(yq e "$path.kubeconfig // \"\"" "$yaml_file")
-            context=$(yq e "$path.kubecontext // \"\"" "$yaml_file")
-            resolved_kubeconfig=""
-            resolved_context=""
-            read -r resolved_kubeconfig resolved_context < <(kubeaccess_precheck "lock" "$use_global" \
-                "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$kubeconfig" "$context" false 2>/dev/null) || true
-            if [ -n "$resolved_kubeconfig" ]; then
-                egs_cluster_lock_key "$resolved_kubeconfig" "$resolved_context"
-            fi
-        done
+        fields="[\"$section\", (.name // .appname // \"\"), .use_global_kubeconfig, (.kubeconfig // \"\"), (.kubecontext // \"\"), .skip_installation] | join(strenv(EGS_FS))"
+        expr+="${expr:+, }(.$section | select(tag == \"!!seq\") | .[] | $fields), (.$section | select(tag == \"!!map\") | $fields)"
     done
+    EGS_FS="$EGS_FS" yq e "$expr" "$yaml_file" | grep -v '^[[:space:]]*$' || true
+}
+
+# The kubeconfig and context that kubeaccess_precheck picks for a component, worked out once per
+# (use_global_kubeconfig, kubeconfig, kubecontext) and kept for the run. Sets RESOLVED_KUBECONFIG and
+# RESOLVED_CONTEXT, both empty when the kubeconfig or context set in the config does not work. Call
+# it as a command, not inside $(...), so that the answer is kept in this shell.
+declare -A EGS_RESOLVED=()
+resolve_cluster() {
+    local use_global=$1 kubeconfig=$2 kubecontext=$3 key resolved_kubeconfig="" resolved_context=""
+    if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
+        use_global="true"
+    fi
+    if [ "$kubeconfig" = "null" ]; then
+        kubeconfig=""
+    fi
+    if [ "$kubecontext" = "null" ]; then
+        kubecontext=""
+    fi
+    key="$use_global$EGS_FS$kubeconfig$EGS_FS$kubecontext"
+    if [ -z "${EGS_RESOLVED[$key]+set}" ]; then
+        read -r resolved_kubeconfig resolved_context < <(kubeaccess_precheck "cluster" "$use_global" \
+            "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
+        EGS_RESOLVED[$key]="$resolved_kubeconfig$EGS_FS$resolved_context"
+    fi
+    RESOLVED_KUBECONFIG=${EGS_RESOLVED[$key]%%"$EGS_FS"*}
+    RESOLVED_CONTEXT=${EGS_RESOLVED[$key]#*"$EGS_FS"}
+}
+
+# The locks a run takes (see egs_lock_acquire): its directory, the global cluster, and the cluster of
+# every entry in the config sections named, whether or not this run uses that entry. Sets
+# EGS_LOCK_KEYS. Call it as a command, so that the clusters it works out stay known for the run.
+config_lock_keys() {
+    local yaml_file=$1 use_global kubeconfig kubecontext pair key
+    local -A pair_seen=()
+    shift
+    EGS_LOCK_KEYS=("directory $BASE_PATH")
+    pair_seen["$GLOBAL_KUBECONFIG$EGS_FS$GLOBAL_KUBECONTEXT"]=1
+    key=$(egs_cluster_lock_key "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT") || true
+    if [ -n "$key" ]; then
+        EGS_LOCK_KEYS+=("$key")
+    fi
+    while IFS=$EGS_FS read -r _ _ use_global kubeconfig kubecontext _; do
+        resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+        pair="$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT"
+        if [ -z "$RESOLVED_KUBECONFIG" ] || [ -n "${pair_seen[$pair]+set}" ]; then
+            continue
+        fi
+        pair_seen[$pair]=1
+        key=$(egs_cluster_lock_key "$RESOLVED_KUBECONFIG" "$RESOLVED_CONTEXT") || true
+        if [ -n "$key" ]; then
+            EGS_LOCK_KEYS+=("$key")
+        fi
+    done < <(config_cluster_entries "$yaml_file" "$@")
 }
 
 # ── Cluster access ─────────────────────────────────────────────────────────────────────────────
-# Before it deletes anything, the uninstall asks each cluster it works on once: one request (GET
-# /version, no API discovery) that gives up after EGS_CONNECT_TIMEOUT. If one does not answer or does
-# not accept the credentials, it stops with a list, so nothing is half removed. Without this, each
-# later step waits for a cluster that does not answer: kubectl_retry treats a connection error as
-# transient and tries again for a long time.
+# Before it deletes anything, the uninstall asks each cluster it works on once, all at the same time
+# (see clusters_probe). If one does not answer or does not accept the credentials, it stops with a
+# list, so nothing is half removed. Without this, each later step waits for a cluster that does not
+# answer: kubectl_retry treats a connection error as transient and tries again for a long time.
 # The clusters: the global one (the stale pod pruning always uses it), the controller cluster for the
 # controller steps, and the clusters of the UI and of each entry in the worker, additional app and
 # manifest lists that this run removes (an entry with skip_installation: true included, because the
 # uninstall still contacts its cluster).
-uninstall_check_clusters() {
-    local yaml_file=$1 section count i name use_global kubeconfig kubecontext component key out
-    local resolved_kubeconfig resolved_context
-    local -a components=() order=() failures=()
-    local -A used_for=() cluster_kubeconfig=() cluster_context=()
+#
+# Whether clusters answer: one request each (GET /version, which needs no API discovery) that gives up
+# after EGS_CONNECT_TIMEOUT. clusters_probe asks the clusters given (as kubeconfig EGS_FS context) all at
+# the same time, so the ones that do not answer cost EGS_CONNECT_TIMEOUT once in all, not once each.
+# Each answer is kept in CLUSTER_ACCESS_ERROR: empty when the cluster answers, otherwise the last line
+# kubectl printed. An account that may not read /version is told "Forbidden": the cluster answered.
+# Call it as a command, not inside $(...): the answers are kept in this shell only.
+declare -A CLUSTER_ACCESS_ERROR=()
+clusters_probe() {
+    local pair i rc message
+    local -a todo=()
+    for pair in "$@"; do
+        if [ -z "${CLUSTER_ACCESS_ERROR[$pair]+set}" ]; then
+            CLUSTER_ACCESS_ERROR[$pair]="no answer"
+            todo+=("$pair")
+        fi
+    done
+    if [ "${#todo[@]}" -eq 0 ]; then
+        return 0
+    fi
+    while read -r i rc message; do
+        if [ "$rc" = "0" ]; then
+            CLUSTER_ACCESS_ERROR[${todo[$i]}]=""
+        else
+            CLUSTER_ACCESS_ERROR[${todo[$i]}]="${message:-no answer}"
+        fi
+    done < <(
+        for i in "${!todo[@]}"; do
+            (
+                rc=0
+                message=$(kubectl --kubeconfig "${todo[$i]%%"$EGS_FS"*}" --context "${todo[$i]#*"$EGS_FS"}" \
+                    --request-timeout="$EGS_CONNECT_TIMEOUT" get --raw /version 2>&1 >/dev/null) || rc=$?
+                if [[ "$message" == *"(Forbidden)"* ]]; then
+                    rc=0
+                fi
+                printf '%s %s %s\n' "$i" "$rc" "$(printf '%s\n' "$message" | grep -v '^[[:space:]]*$' | tail -n 1)"
+            ) &
+        done
+        wait
+    )
+}
 
-    components+=("pruning stale pods|true||")
+uninstall_check_clusters() {
+    local yaml_file=$1 section name use_global kubeconfig kubecontext component key index message
+    local -a components=() sections=() order=() failures=()
+    local -A used_for=() entries_seen=()
+
+    components+=("pruning stale pods${EGS_FS}true$EGS_FS$EGS_FS")
     if [ "$SKIP_DELETE_SLICES" != "true" ] ||
         { [ "$ENABLE_CLUSTER_REGISTRATION" = "true" ] && [ "$SKIP_CLUSTER_UNREGISTRATION" != "true" ]; } ||
         { [ "$ENABLE_PROJECT_CREATION" = "true" ] && [ "$SKIP_PROJECT_DELETION" != "true" ]; } ||
         { [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$SKIP_CONTROLLER_UNINSTALL" != "true" ]; }; then
-        components+=("controller|$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG|$KUBESLICE_CONTROLLER_KUBECONFIG|$KUBESLICE_CONTROLLER_KUBECONTEXT")
+        components+=("controller$EGS_FS$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG$EGS_FS$KUBESLICE_CONTROLLER_KUBECONFIG$EGS_FS$KUBESLICE_CONTROLLER_KUBECONTEXT")
     fi
     if [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$SKIP_UI_UNINSTALL" != "true" ]; then
-        components+=("UI|$KUBESLICE_UI_USE_GLOBAL_KUBECONFIG|$KUBESLICE_UI_KUBECONFIG|$KUBESLICE_UI_KUBECONTEXT")
+        components+=("UI$EGS_FS$KUBESLICE_UI_USE_GLOBAL_KUBECONFIG$EGS_FS$KUBESLICE_UI_KUBECONFIG$EGS_FS$KUBESLICE_UI_KUBECONTEXT")
     fi
-    for section in kubeslice_worker_egs additional_apps manifests; do
-        case "$section" in
-        kubeslice_worker_egs)
-            if [ "$ENABLE_INSTALL_WORKER" != "true" ] || [ "$SKIP_WORKER_UNINSTALL" = "true" ]; then continue; fi ;;
-        additional_apps)
-            if [ "$ENABLE_INSTALL_ADDITIONAL_APPS" != "true" ] || [ "$SKIP_ADDITIONAL_APPS" = "true" ]; then continue; fi ;;
-        manifests)
-            if [ "$(yq e '.enable_custom_apps // "false"' "$yaml_file")" != "true" ] || [ "$SKIP_CUSTOM_APPS" = "true" ]; then continue; fi ;;
-        esac
-        if [ "$(yq e ".$section | type" "$yaml_file")" != '!!seq' ]; then
-            continue
-        fi
-        count=$(yq e ".$section | length" "$yaml_file")
-        for ((i = 0; i < count; i++)); do
-            name=$(yq e ".${section}[$i].name // .${section}[$i].appname // \"${section}[$i]\"" "$yaml_file")
-            use_global=$(yq e ".${section}[$i].use_global_kubeconfig" "$yaml_file")
-            if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
-                use_global="true"
-            fi
-            kubeconfig=$(yq e ".${section}[$i].kubeconfig // \"\"" "$yaml_file")
-            kubecontext=$(yq e ".${section}[$i].kubecontext // \"\"" "$yaml_file")
-            components+=("$name|$use_global|$kubeconfig|$kubecontext")
-        done
-    done
+    if [ "$ENABLE_INSTALL_WORKER" = "true" ] && [ "$SKIP_WORKER_UNINSTALL" != "true" ]; then
+        sections+=(kubeslice_worker_egs)
+    fi
+    if [ "$ENABLE_INSTALL_ADDITIONAL_APPS" = "true" ] && [ "$SKIP_ADDITIONAL_APPS" != "true" ]; then
+        sections+=(additional_apps)
+    fi
+    if [ "$(yq e '.enable_custom_apps // "false"' "$yaml_file")" = "true" ] && [ "$SKIP_CUSTOM_APPS" != "true" ]; then
+        sections+=(manifests)
+    fi
+    if [ "${#sections[@]}" -gt 0 ]; then
+        while IFS=$EGS_FS read -r section name use_global kubeconfig kubecontext _; do
+            index=${entries_seen[$section]:-0}
+            entries_seen[$section]=$((index + 1))
+            components+=("${name:-${section}[$index]}$EGS_FS$use_global$EGS_FS$kubeconfig$EGS_FS$kubecontext")
+        done < <(config_cluster_entries "$yaml_file" "${sections[@]}")
+    fi
 
-    # Resolve each part as its step does, and group the parts by cluster.
+    # Work out the cluster of each part as its step does, and group the parts by cluster.
     for component in "${components[@]}"; do
-        IFS='|' read -r name use_global kubeconfig kubecontext <<<"$component"
-        resolved_kubeconfig=""
-        resolved_context=""
-        read -r resolved_kubeconfig resolved_context < <(kubeaccess_precheck "cluster access: $name" \
-            "$use_global" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
-        if [ -z "$resolved_kubeconfig" ] || [ -z "$resolved_context" ]; then
+        IFS=$EGS_FS read -r name use_global kubeconfig kubecontext <<<"$component"
+        resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+        if [ -z "$RESOLVED_KUBECONFIG" ] || [ -z "$RESOLVED_CONTEXT" ]; then
             failures+=("$name: the kubeconfig or context set for it in the config does not work (the context must be in the kubeconfig file).")
             continue
         fi
-        key="$resolved_kubeconfig|$resolved_context"
+        key="$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT"
         if [ -z "${used_for[$key]+set}" ]; then
             order+=("$key")
-            cluster_kubeconfig[$key]="$resolved_kubeconfig"
-            cluster_context[$key]="$resolved_context"
         fi
         used_for[$key]="${used_for[$key]:+${used_for[$key]}, }$name"
     done
 
-    echo "🔎 Cluster access: one request to each cluster this uninstall works on (gives up after $EGS_CONNECT_TIMEOUT)"
+    echo "🔎 Cluster access: one request to each cluster this uninstall works on, all at the same time (each gives up after $EGS_CONNECT_TIMEOUT)"
+    clusters_probe "${order[@]}"
     for key in "${order[@]}"; do
-        if out=$(kubectl --kubeconfig "${cluster_kubeconfig[$key]}" --context "${cluster_context[$key]}" \
-            --request-timeout="$EGS_CONNECT_TIMEOUT" get --raw /version 2>&1 >/dev/null) || [[ "$out" == *"(Forbidden)"* ]]; then
-            echo "✔️ Cluster of context ${cluster_context[$key]} answers (${used_for[$key]})"
+        if [ -z "${CLUSTER_ACCESS_ERROR[$key]}" ]; then
+            echo "✔️ Cluster of context ${key#*"$EGS_FS"} answers (${used_for[$key]})"
         else
-            out=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1)
-            failures+=("No access to the cluster of context ${cluster_context[$key]} ($(get_api_server_url "${cluster_kubeconfig[$key]}" "${cluster_context[$key]}" 2>/dev/null)), used for ${used_for[$key]}: ${out:-no answer}")
+            failures+=("No access to the cluster of context ${key#*"$EGS_FS"} ($(get_api_server_url "${key%%"$EGS_FS"*}" "${key#*"$EGS_FS"}" 2>/dev/null)), used for ${used_for[$key]}: ${CLUSTER_ACCESS_ERROR[$key]}")
         fi
     done
     if [ "${#failures[@]}" -gt 0 ]; then
         echo "❌ Cluster access check failed, so nothing was deleted:"
-        for out in "${failures[@]}"; do
-            echo "  - $out"
+        for message in "${failures[@]}"; do
+            echo "  - $message"
         done
         echo "  Check the kubeconfig and context set for these clusters, and that this machine reaches their"
         echo "  API servers (for a slow link, set EGS_CONNECT_TIMEOUT, for example 30s). To leave out a cluster"
@@ -2778,8 +2839,8 @@ if [ -n "$EGS_INPUT_YAML" ]; then
         validate_paths
         # One run at a time per cluster and per directory: an uninstall during an install (or another
         # uninstall) on the same cluster breaks both.
-        mapfile -t EGS_LOCK_KEYS < <(config_lock_keys "$EGS_INPUT_YAML" kubeslice_controller_egs \
-            kubeslice_ui_egs kubeslice_worker_egs additional_apps manifests commands)
+        config_lock_keys "$EGS_INPUT_YAML" kubeslice_controller_egs kubeslice_ui_egs kubeslice_worker_egs \
+            additional_apps manifests commands
         egs_lock_acquire "${EGS_LOCK_KEYS[@]}"
         # Each cluster this run works on must answer before anything is deleted.
         uninstall_check_clusters "$EGS_INPUT_YAML"

@@ -1010,21 +1010,44 @@ if [ "$MULTI_CLUSTER" = "true" ]; then
     echo ""
     install_lock_clusters
 
-    # Each cluster answers? One request each, so a cluster that does not answer is reported after
-    # EGS_CONNECT_TIMEOUT instead of the steps below waiting on it.
+    # Each cluster answers? One request each, all at the same time, so every cluster that does not
+    # answer is reported after EGS_CONNECT_TIMEOUT, instead of the steps below waiting on them.
     print_info "Checking connectivity to the controller and worker clusters..."
-    if ! kubectl --kubeconfig "$CONTROLLER_KUBECONFIG" ${CONTROLLER_CONTEXT:+--context "$CONTROLLER_CONTEXT"} \
-        --request-timeout="$EGS_CONNECT_TIMEOUT" get --raw /version >/dev/null 2>&1; then
-        print_error "Cannot connect to the controller cluster (kubeconfig $CONTROLLER_KUBECONFIG${CONTROLLER_CONTEXT:+, context $CONTROLLER_CONTEXT})."
+    probe_kubeconfigs=("$CONTROLLER_KUBECONFIG")
+    probe_contexts=("$CONTROLLER_CONTEXT")
+    probe_names=("the controller cluster")
+    for i in "${!WORKER_KUBECONFIGS[@]}"; do
+        probe_kubeconfigs+=("${WORKER_KUBECONFIGS[$i]}")
+        probe_contexts+=("${WORKER_CONTEXTS[$i]:-}")
+        probe_names+=("worker cluster $((i + 1))")
+    done
+    probe_errors=()
+    while read -r i rc message; do
+        if [ "$rc" != "0" ]; then
+            probe_errors[i]="${message:-no answer}"
+        fi
+    done < <(
+        for i in "${!probe_kubeconfigs[@]}"; do
+            (
+                rc=0
+                message=$(kubectl --kubeconfig "${probe_kubeconfigs[$i]}" ${probe_contexts[$i]:+--context "${probe_contexts[$i]}"} \
+                    --request-timeout="$EGS_CONNECT_TIMEOUT" get --raw /version 2>&1 >/dev/null) || rc=$?
+                if [[ "$message" == *"(Forbidden)"* ]]; then
+                    rc=0
+                fi
+                printf '%s %s %s\n' "$i" "$rc" "$(printf '%s\n' "$message" | grep -v '^[[:space:]]*$' | tail -n 1)"
+            ) &
+        done
+        wait
+    )
+    if [ "${#probe_errors[@]}" -gt 0 ]; then
+        for i in "${!probe_kubeconfigs[@]}"; do
+            if [ -n "${probe_errors[$i]:-}" ]; then
+                print_error "Cannot connect to ${probe_names[$i]} (kubeconfig ${probe_kubeconfigs[$i]}${probe_contexts[$i]:+, context ${probe_contexts[$i]}}): ${probe_errors[$i]}"
+            fi
+        done
         exit 1
     fi
-    for i in "${!WORKER_KUBECONFIGS[@]}"; do
-        if ! kubectl --kubeconfig "${WORKER_KUBECONFIGS[$i]}" ${WORKER_CONTEXTS[$i]:+--context "${WORKER_CONTEXTS[$i]}"} \
-            --request-timeout="$EGS_CONNECT_TIMEOUT" get --raw /version >/dev/null 2>&1; then
-            print_error "Cannot connect to worker cluster $((i + 1)) (kubeconfig ${WORKER_KUBECONFIGS[$i]}${WORKER_CONTEXTS[$i]:+, context ${WORKER_CONTEXTS[$i]}})."
-            exit 1
-        fi
-    done
     print_success "All clusters answer"
     echo ""
     # For multi-cluster, we'll use component-specific kubeconfigs later
