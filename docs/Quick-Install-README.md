@@ -30,7 +30,7 @@ The EGS Quick Installer provides a **one-command installation** experience for E
 2. **kubectl**: Configured and connected to your cluster
 3. **EGS License**: Valid license file (`egs-license.yaml` in current directory) - **Only required when installing Controller. Not required for UI, Worker, or prerequisites (PostgreSQL, Prometheus, GPU Operator).** In multi-cluster mode, the license is automatically applied to the controller cluster.
 4. **Required Tools**: `yq` (v4.44.2+), `helm` (v3.15.0+), `kubectl` (v1.23.6+), `jq` (v1.6+), `git`
-5. **Not on OpenShift?** Set the workload endpoint values (`aiops.predictorIngressDomain`, `aiops.predictorAuthUrl`, `kubeslice.apigw.workloadEndpointDomain`) yourself. The installer reads them from the cluster on OpenShift only: see [Workload Endpoint Settings](#workload-endpoint-settings-openshift).
+5. **Not on OpenShift?** Set the workload endpoint values (`aiops.predictorIngressDomain`, `aiops.predictorAuthUrl`, `kubeslice.apigw.workloadEndpointDomain`) yourself, and have ingress-nginx (IngressClass `nginx`) on every worker cluster. The installer reads the values from the cluster on OpenShift only, and **stops before installing anything while one is missing**: see [Workload Endpoint Settings](#workload-endpoint-settings-openshift) and the [Pre-install Checklist](../README.md#-pre-install-checklist). Not using workload endpoints? Add `--skip-endpoint-check`.
    - The installer checks these **up front and aborts before downloading anything** if `git`, `kubectl`, `yq`, or `jq` is missing.
    - Reliable `yq` install (avoids snap's `/tmp` confinement): `curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq`
 
@@ -543,10 +543,33 @@ These flags make the installer safer to run repeatedly and easier to review befo
 | `--generate-config` (alias `--dry-run`) | Generate `egs-installer-config.yaml` and **exit before any cluster-mutating action** (no license apply, no installs). Use it to review the config first. | Off |
 | `--preserve-config` | Reuse an existing `egs-installer-config.yaml` as-is instead of regenerating it, so manual edits survive a re-run. | Off |
 | `--skip-dependency-check` | Bypass the helm/deployment-based PostgreSQL/Controller/UI prerequisite detection (for dependencies running under non-standard release names). | Off |
+| `--skip-endpoint-check` | Install even when the workload endpoint settings (endpoint domain, auth URL) or the IngressClass `nginx` on a worker are missing. Workload endpoints do not work until they are set. See [Preflight checks](#preflight-checks). | Off |
 | `--local-repo PATH` | Use a local `egs-installation` checkout instead of cloning from GitHub (air-gapped, pinned-version, or pre-merge `release-*` branch testing). See [Using a Local Checkout](#using-a-local-checkout---local-repo) for examples. | Clone from GitHub |
 | `--branch NAME` | Clone this branch of `egs-installation` instead of `main` (e.g. `release-billings`). Fails if the branch cannot be cloned; never falls back to `main`. Ignored with `--local-repo`. Fetch `install-egs.sh` from the same branch: see [Example D](#example-d--install-straight-from-a-branch---branch). | `main` |
 
 > ✅ **Safe by default:** The installer performs a single up-front tool check and **aborts before any download** if `git`, `kubectl`, `yq`, or `jq` is missing. On any early exit a cleanup trap removes temporary files and restores your original `kubectl` context, so the cluster is never left half-switched. When a config is regenerated, the previous one is backed up to `egs-installer-config.yaml.bak.<timestamp>`.
+
+#### Preflight checks
+
+After applying the license and **before installing anything**, the installer checks the following,
+and stops with a list of what is missing:
+
+| Check | Fails when |
+|-------|------------|
+| License | Secret `egs-license-file` is not in `kubeslice-controller` on the controller cluster. The message gives the cluster fingerprint to request a license with ([EGS License Setup](EGS-License-Setup.md)). An expired license only gives a warning |
+| Workload endpoint settings | `aiops.predictorIngressDomain` or `aiops.predictorAuthUrl` of a worker, or `kubeslice.apigw.workloadEndpointDomain`, is empty or still the `example.com` placeholder (on OpenShift the installer fills them in first) |
+| Ingress class | A worker cluster has no IngressClass `nginx` (unless that worker sets `ingress-nginx.enabled: true`), or the controller cluster has none for the auth server Ingress when `kubeslice_controller_egs.inference_auth_ingress` is enabled |
+
+When a check fails, fix it and run again. After editing the generated `egs-installer-config.yaml`,
+run with `--preserve-config` (without it the config is generated again and the edits are replaced).
+`--skip-endpoint-check` skips the endpoint and ingress class checks.
+
+- **One install at a time:** a second run stops while one is running (lock file
+  `${TMPDIR:-/tmp}/egs-install.lock`; set `EGS_LOCK_FILE` to use another path). If no install is
+  running and the lock is still there, the message tells you how to remove it.
+- **A cluster that does not answer** is reported within about a minute instead of the check waiting
+  forever. Each request gives up after `EGS_CONNECT_TIMEOUT` (default `10s`); set it higher for slow
+  links, for example `EGS_CONNECT_TIMEOUT=30s`.
 
 ### Using a Local Checkout (`--local-repo`)
 
@@ -1083,6 +1106,7 @@ curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
 ### Single-Cluster Installation Order
 
 1. **📜 EGS License** (Applied to `kubeslice-controller` namespace) - *Only applied when installing Controller. Not required for UI, Worker, or prerequisites only.*
+   Then the [preflight checks](#preflight-checks) run: nothing below is installed when one fails.
 2. **🗄️ PostgreSQL** (Namespace: `kt-postgresql`) - *Can be skipped*
 3. **📊 Prometheus Stack** (Namespace: `egs-monitoring`) - *Can be skipped*
 4. **🎮 GPU Operator** (Namespace: `egs-gpu-operator`) - *Can be manually skipped with `--skip-gpu-operator`*
@@ -1095,7 +1119,8 @@ curl -fsSL https://repo.egs.avesha.io/install-egs.sh | bash -s -- \
 In multi-cluster mode, prerequisites are installed on EACH cluster:
 
 **Controller Cluster:**
-1. **📜 EGS License** (Applied to `kubeslice-controller` namespace)
+1. **📜 EGS License** (Applied to `kubeslice-controller` namespace). Then the
+   [preflight checks](#preflight-checks) run for every cluster: nothing below is installed when one fails.
 2. **🗄️ PostgreSQL** (Namespace: `kt-postgresql`) - *Can be skipped with `--skip-postgresql`*
 3. **📊 Prometheus Stack** (Namespace: `egs-monitoring`) - *Can be skipped with `--skip-controller-prometheus`*
 4. **🎮 GPU Operator** (Namespace: `egs-gpu-operator`) - *Can be skipped with `--skip-controller-gpu-operator`*
@@ -1141,15 +1166,20 @@ instead of `--generate-config` (without it the config is generated again and the
 endpoint ingress, its certificate and the auth route are set up separately: see
 [Workload Endpoints and Service Profiles](Workload-Endpoints-and-Service-Profiles.md).
 
-> ⚠️ **Not OpenShift (EKS, GKE, AKS, on-prem and others): set these values yourself.** The installer
-> cannot read them there, so the shipped placeholders (`inference.example.com` and
-> `https://egs-auth.example.com/validate`) are installed as they are, and workload endpoints do not
-> work until real values are set: their URLs use the placeholder domain and every request fails
-> authentication. Run with `--generate-config`, set `aiops.predictorIngressDomain` and
-> `aiops.predictorAuthUrl` on every worker and `kubeslice.apigw.workloadEndpointDomain` in the UI
-> section, then run the same command again with `--preserve-config` instead of `--generate-config`.
-> Without `--preserve-config` the config is generated again from the template and your values are
-> lost (the edited file is only kept as a `.bak` copy).
+> ⚠️ **Not OpenShift (EKS, GKE, AKS, LKE, on-prem and others): set these values yourself.** The
+> installer cannot read them there, and **stops before installing anything** while the shipped
+> placeholders (`inference.example.com` and `https://egs-auth.example.com/validate`) are still in
+> the config ([preflight checks](#preflight-checks)). Run with `--generate-config`, set
+> `aiops.predictorIngressDomain` and `aiops.predictorAuthUrl` on every worker (the api-gw domain is
+> taken from the workers), then run the same command again with `--preserve-config` instead of
+> `--generate-config`. Without `--preserve-config` the config is generated again from the template
+> and your values are lost (the edited file is only kept as a `.bak` copy).
+>
+> For the auth URL, the installer can also create an Ingress for the inference auth server: set
+> `kubeslice_controller_egs.inference_auth_ingress` (`enabled: true`, `host: <auth-host>`) in the
+> config, and it sets `aiops.predictorAuthUrl` to `https://<auth-host>/validate`. See step 3 of
+> [Workload Endpoints and Service Profiles](Workload-Endpoints-and-Service-Profiles.md#3-inference-auth-server-url).
+> To install without workload endpoints, add `--skip-endpoint-check`.
 
 ### GPU Nodes Detection
 
