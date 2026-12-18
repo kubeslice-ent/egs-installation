@@ -36,6 +36,109 @@ echo "=====================================EGS Install Prerequisites Script exec
 # Exit immediately if a command exits with a non-zero status
 set -e
 
+# Each cluster connectivity check is a single request (GET /version) that gives up after this long,
+# so a cluster that does not answer is reported after about 10 seconds instead of the check
+# waiting forever. Set EGS_CONNECT_TIMEOUT (for example 30s) for slow links.
+EGS_CONNECT_TIMEOUT="${EGS_CONNECT_TIMEOUT:-10s}"
+
+# ── One run at a time per cluster ───────────────────────────────────────────────────────────
+# Two runs on the same cluster break each other (Helm: "another operation is in progress"), and
+# two runs in the same directory overwrite each other's files. So before it changes anything, a
+# run takes a lock for each cluster it works on (by the API server URL in the kubeconfig) and one
+# for its directory: a symbolic link in EGS_LOCK_DIR (default ${TMPDIR:-/tmp}) whose target is the
+# PID of the run, created in one step. Runs on other clusters from other directories go ahead.
+# install-egs.sh takes the locks, and the scripts it starts share them.
+EGS_LOCK_DIR="${EGS_LOCK_DIR:-${TMPDIR:-/tmp}}"
+EGS_LOCKS_HELD=()
+
+egs_pid_running() {
+    kill -0 "$1" 2>/dev/null || [ -d "/proc/$1" ]
+}
+
+# Prints the lock key of the cluster a context points at, "cluster <API server URL>", read from
+# the kubeconfig without a request to the cluster. An empty kubeconfig or context means kubectl's
+# default. Prints nothing when the context is not there.
+egs_cluster_lock_key() {
+    local args=() server
+    if [ -n "$1" ]; then
+        args+=(--kubeconfig "$1")
+    fi
+    if [ -n "$2" ]; then
+        args+=(--context "$2")
+    fi
+    server=$(kubectl config view "${args[@]}" --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null) || true
+    if [ -n "$server" ]; then
+        echo "cluster $server"
+    fi
+}
+
+# Prints the lock file of a key.
+egs_lock_path() {
+    local name
+    name=$(printf '%s' "$1" | tr -c 'A-Za-z0-9.-' '_')
+    if [ "${#name}" -gt 120 ]; then
+        name="${name:0:100}_$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+    fi
+    echo "$EGS_LOCK_DIR/egs-$name.lock"
+}
+
+# Takes the lock of each key given ("cluster <URL>", "directory <path>", "kubeconfig <path>"), or
+# stops the run when another run holds one. A lock held by the install-egs.sh run that started
+# this script is shared with it.
+egs_lock_acquire() {
+    local key file holder taken command_line
+    while IFS= read -r key; do
+        [ -n "$key" ] || continue
+        file=$(egs_lock_path "$key")
+        holder=$(readlink "$file" 2>/dev/null || true)
+        if [ "$holder" = "$$" ] ||
+            { [ -n "$holder" ] && [ "$holder" = "${EGS_LOCK_HOLDER:-}" ] && egs_pid_running "$holder"; }; then
+            continue
+        fi
+        taken="false"
+        for _ in 1 2; do
+            if ln -s "$$" "$file" 2>/dev/null; then
+                EGS_LOCKS_HELD+=("$file")
+                taken="true"
+                break
+            fi
+            holder=$(readlink "$file" 2>/dev/null || true)
+            if [ -n "$holder" ] && egs_pid_running "$holder"; then
+                command_line=$(ps -p "$holder" -o args= 2>/dev/null | cut -c1-100) || true
+                echo "❌ Another EGS run is using $key (PID $holder${command_line:+: $command_line})."
+                case "$key" in
+                cluster*) echo "   Two runs on the same cluster break each other." ;;
+                directory*) echo "   Two runs in the same directory overwrite each other's files." ;;
+                kubeconfig*) echo "   install-egs.sh switches the current context of this kubeconfig while it runs." ;;
+                esac
+                echo "   Wait for it to finish, then run this again. If no EGS run is going on, remove the lock: rm $file"
+                exit 1
+            fi
+            # The run that took the lock ended without removing it.
+            echo "ℹ️  Removing a lock left by an earlier run (PID ${holder:-unknown}): $file"
+            rm -f "$file" 2>/dev/null || true
+        done
+        if [ "$taken" != "true" ]; then
+            echo "❌ Could not take the lock $file. If no EGS run is going on, remove it and run again."
+            exit 1
+        fi
+    done < <(printf '%s\n' "$@" | sort -u)
+    if [ -z "${EGS_LOCK_HOLDER:-}" ] || ! egs_pid_running "$EGS_LOCK_HOLDER"; then
+        export EGS_LOCK_HOLDER="$$"
+    fi
+}
+
+# shellcheck disable=SC2329 # called from the EXIT trap
+egs_lock_release() {
+    local file
+    for file in "${EGS_LOCKS_HELD[@]}"; do
+        if [ "$(readlink "$file" 2>/dev/null)" = "$$" ]; then
+            rm -f "$file" 2>/dev/null || true
+        fi
+    done
+    EGS_LOCKS_HELD=()
+}
+
 # Print introductory statement
 echo "====================================================="
 echo "           EGS Install Prerequisites Script          "
@@ -264,9 +367,10 @@ validate_kubecontext() {
     fi
 
     # Try to use the context to connect to the cluster
+    echo "🔌 Connecting to the cluster of context '$kubecontext' (gives up after $EGS_CONNECT_TIMEOUT if it does not answer)..." >&2
     local cluster_info
-    cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" --context "$kubecontext" 2>&1)
-    if [[ $? -ne 0 ]]; then
+    # "if !" keeps set -e from ending the run before the error is printed.
+    if ! cluster_info=$(kubectl get --raw /version --kubeconfig "$kubeconfig_path" --context "$kubecontext" --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1); then
         echo "❌ Error: Kubecontext '$kubecontext' is invalid or cannot connect to the cluster." >&2
         echo "Details: $cluster_info" >&2
         exit 1
@@ -1595,6 +1699,77 @@ merge_inline_values() {
     echo "$combined_values_file"
 }
 
+# Separates the fields of the records below (config entries, kubeconfig and context pairs): a control
+# character, so no value in the config (a name, a kubeconfig path, a context) can contain it.
+EGS_FS=$'\x1f'
+
+# One line per entry of the config sections named, all read with a single yq call, the fields
+# separated by EGS_FS: section, name, use_global_kubeconfig, kubeconfig, kubecontext, skip_installation.
+# A section that is a map (kubeslice_controller_egs, kubeslice_ui_egs) is one entry. A field that is
+# not set gives an empty value; a section that is missing or empty gives no line.
+config_cluster_entries() {
+    local yaml_file=$1 section fields expr=""
+    shift
+    for section in "$@"; do
+        fields="[\"$section\", (.name // .appname // \"\"), .use_global_kubeconfig, (.kubeconfig // \"\"), (.kubecontext // \"\"), .skip_installation] | join(strenv(EGS_FS))"
+        expr+="${expr:+, }(.$section | select(tag == \"!!seq\") | .[] | $fields), (.$section | select(tag == \"!!map\") | $fields)"
+    done
+    EGS_FS="$EGS_FS" yq e "$expr" "$yaml_file" | grep -v '^[[:space:]]*$' || true
+}
+
+# The kubeconfig and context that kubeaccess_precheck picks for a component, worked out once per
+# (use_global_kubeconfig, kubeconfig, kubecontext) and kept for the run. Sets RESOLVED_KUBECONFIG and
+# RESOLVED_CONTEXT, both empty when the kubeconfig or context set in the config does not work. Call
+# it as a command, not inside $(...), so that the answer is kept in this shell.
+declare -A EGS_RESOLVED=()
+resolve_cluster() {
+    local use_global=$1 kubeconfig=$2 kubecontext=$3 key resolved_kubeconfig="" resolved_context=""
+    if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
+        use_global="true"
+    fi
+    if [ "$kubeconfig" = "null" ]; then
+        kubeconfig=""
+    fi
+    if [ "$kubecontext" = "null" ]; then
+        kubecontext=""
+    fi
+    key="$use_global$EGS_FS$kubeconfig$EGS_FS$kubecontext"
+    if [ -z "${EGS_RESOLVED[$key]+set}" ]; then
+        read -r resolved_kubeconfig resolved_context < <(kubeaccess_precheck "cluster" "$use_global" \
+            "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
+        EGS_RESOLVED[$key]="$resolved_kubeconfig$EGS_FS$resolved_context"
+    fi
+    RESOLVED_KUBECONFIG=${EGS_RESOLVED[$key]%%"$EGS_FS"*}
+    RESOLVED_CONTEXT=${EGS_RESOLVED[$key]#*"$EGS_FS"}
+}
+
+# The locks a run takes (see egs_lock_acquire): its directory, the global cluster, and the cluster of
+# every entry in the config sections named, whether or not this run uses that entry. Sets
+# EGS_LOCK_KEYS. Call it as a command, so that the clusters it works out stay known for the run.
+config_lock_keys() {
+    local yaml_file=$1 use_global kubeconfig kubecontext pair key
+    local -A pair_seen=()
+    shift
+    EGS_LOCK_KEYS=("directory $BASE_PATH")
+    pair_seen["$GLOBAL_KUBECONFIG$EGS_FS$GLOBAL_KUBECONTEXT"]=1
+    key=$(egs_cluster_lock_key "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT") || true
+    if [ -n "$key" ]; then
+        EGS_LOCK_KEYS+=("$key")
+    fi
+    while IFS=$EGS_FS read -r _ _ use_global kubeconfig kubecontext _; do
+        resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+        pair="$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT"
+        if [ -z "$RESOLVED_KUBECONFIG" ] || [ -n "${pair_seen[$pair]+set}" ]; then
+            continue
+        fi
+        pair_seen[$pair]=1
+        key=$(egs_cluster_lock_key "$RESOLVED_KUBECONFIG" "$RESOLVED_CONTEXT") || true
+        if [ -n "$key" ]; then
+            EGS_LOCK_KEYS+=("$key")
+        fi
+    done < <(config_cluster_entries "$yaml_file" "$@")
+}
+
 # Initialize skip flags with default values
 SKIP_RUN_COMMANDS="false"
 SKIP_CUSTOM_APPS="false"
@@ -1642,6 +1817,9 @@ if [ -z "$EGS_INPUT_YAML" ]; then
     exit 1
 fi
 
+# Releases the locks this run takes (see egs_lock_acquire), however it ends.
+trap egs_lock_release EXIT
+
 # If an input YAML file is provided, parse it
 if [ -n "$EGS_INPUT_YAML" ]; then
     echo "📂 Parsing input YAML file: $EGS_INPUT_YAML"
@@ -1651,6 +1829,9 @@ if [ -n "$EGS_INPUT_YAML" ]; then
         parse_yaml "$EGS_INPUT_YAML"
         echo "🔍 Calling validate_paths..."
         validate_paths
+        # One run at a time per cluster and per directory.
+        config_lock_keys "$EGS_INPUT_YAML" additional_apps manifests commands
+        egs_lock_acquire "${EGS_LOCK_KEYS[@]}"
     else
         echo "❌ yq command not found. Please install yq to use the --input-yaml option."
         exit 1
@@ -1773,7 +1954,7 @@ else
     run_k8s_commands_from_yaml "$EGS_INPUT_YAML"
 fi
 
-trap display_summary EXIT
+trap 'egs_lock_release; display_summary' EXIT
 
 echo "========================================="
 echo "    EGS Install Prerequisites Script Complete        "
