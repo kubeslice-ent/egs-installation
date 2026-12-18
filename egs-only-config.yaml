@@ -88,9 +88,10 @@ kubeslice_controller_egs:
   # The endpoint ingress on every worker cluster checks each API key by calling the inference auth
   # server, which runs on this (the controller) cluster as a ClusterIP Service. OpenShift: use the
   # route the installer prints instead, and leave this off. Other Kubernetes: enable this to have the
-  # installer create an Ingress for it, after the controller is installed, and set each worker's
-  # aiops.predictorAuthUrl to https://<host>/validate (unless set below). The host must resolve to
-  # this cluster's ingress controller from every worker cluster: a DNS record, or external-dns.
+  # installer create an Ingress for it (path /validate only), after the controller is installed, and
+  # set each worker's aiops.predictorAuthUrl to https://<host>/validate (unless set below). The host
+  # must resolve to this cluster's ingress controller from every worker cluster: a DNS record, or
+  # external-dns. Delete an Ingress made by hand for the same host first (the preflight checks).
   # See docs/Workload-Endpoints-and-Service-Profiles.md.
   inference_auth_ingress:
     enabled: false

@@ -10,56 +10,107 @@
 
 set -e
 
-# Each request of a cluster connectivity check gives up after this long, so a cluster that does not
-# answer is reported within about a minute (kubectl cluster-info makes up to 5 requests) instead of
-# the check waiting forever. Set EGS_CONNECT_TIMEOUT (for example 30s) for slow links.
+# Each cluster connectivity check is a single request (GET /version) that gives up after this long,
+# so a cluster that does not answer is reported after about 10 seconds instead of the check
+# waiting forever. Set EGS_CONNECT_TIMEOUT (for example 30s) for slow links.
 EGS_CONNECT_TIMEOUT="${EGS_CONNECT_TIMEOUT:-10s}"
 
-# ── One install at a time ───────────────────────────────────────────────────────────────────
-# Two runs at the same time break each other (Helm: "another operation is in progress"). A run
-# takes a lock first: a symbolic link whose target is the PID of the run holding it, created in
-# one step. install-egs.sh takes it, and the scripts it starts run under its lock. Set
-# EGS_LOCK_FILE to use another path.
-EGS_LOCK_FILE="${EGS_LOCK_FILE:-${TMPDIR:-/tmp}/egs-install.lock}"
-EGS_LOCK_HELD="false"
+# ── One run at a time per cluster ───────────────────────────────────────────────────────────
+# Two runs on the same cluster break each other (Helm: "another operation is in progress"), and
+# two runs in the same directory overwrite each other's files. So before it changes anything, a
+# run takes a lock for each cluster it works on (by the API server URL in the kubeconfig) and one
+# for its directory: a symbolic link in EGS_LOCK_DIR (default ${TMPDIR:-/tmp}) whose target is the
+# PID of the run, created in one step. Runs on other clusters from other directories go ahead.
+# install-egs.sh takes the locks, and the scripts it starts share them.
+EGS_LOCK_DIR="${EGS_LOCK_DIR:-${TMPDIR:-/tmp}}"
+EGS_LOCKS_HELD=()
 
 egs_pid_running() {
     kill -0 "$1" 2>/dev/null || [ -d "/proc/$1" ]
 }
 
-egs_lock_acquire() {
-    local holder
-    holder=$(readlink "$EGS_LOCK_FILE" 2>/dev/null || true)
-    if [ -n "$holder" ] && [ "$holder" = "${EGS_LOCK_HOLDER:-}" ] && egs_pid_running "$holder"; then
-        return 0 # started by the install-egs.sh run that holds the lock
+# Prints the lock key of the cluster a context points at, "cluster <API server URL>", read from
+# the kubeconfig without a request to the cluster. An empty kubeconfig or context means kubectl's
+# default. Prints nothing when the context is not there.
+egs_cluster_lock_key() {
+    local args=() server
+    if [ -n "$1" ]; then
+        args+=(--kubeconfig "$1")
     fi
-    for _ in 1 2; do
-        if ln -s "$$" "$EGS_LOCK_FILE" 2>/dev/null; then
-            EGS_LOCK_HELD="true"
-            export EGS_LOCK_HOLDER="$$"
-            return 0
+    if [ -n "$2" ]; then
+        args+=(--context "$2")
+    fi
+    server=$(kubectl config view "${args[@]}" --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null) || true
+    if [ -n "$server" ]; then
+        echo "cluster $server"
+    fi
+}
+
+# Prints the lock file of a key.
+egs_lock_path() {
+    local name
+    name=$(printf '%s' "$1" | tr -c 'A-Za-z0-9.-' '_')
+    if [ "${#name}" -gt 120 ]; then
+        name="${name:0:100}_$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+    fi
+    echo "$EGS_LOCK_DIR/egs-$name.lock"
+}
+
+# Takes the lock of each key given ("cluster <URL>", "directory <path>", "kubeconfig <path>"), or
+# stops the run when another run holds one. A lock held by the install-egs.sh run that started
+# this script is shared with it.
+egs_lock_acquire() {
+    local key file holder taken command_line
+    while IFS= read -r key; do
+        [ -n "$key" ] || continue
+        file=$(egs_lock_path "$key")
+        holder=$(readlink "$file" 2>/dev/null || true)
+        if [ "$holder" = "$$" ] ||
+            { [ -n "$holder" ] && [ "$holder" = "${EGS_LOCK_HOLDER:-}" ] && egs_pid_running "$holder"; }; then
+            continue
         fi
-        holder=$(readlink "$EGS_LOCK_FILE" 2>/dev/null || true)
-        if [ -n "$holder" ] && egs_pid_running "$holder"; then
-            echo "❌ Another EGS install is already running (PID $holder: $(ps -p "$holder" -o args= 2>/dev/null | cut -c1-100))."
-            echo "   Two runs at the same time break each other. Wait for it to finish, then run this again."
-            echo "   If no install is running, remove the lock and run again: rm $EGS_LOCK_FILE"
+        taken="false"
+        for _ in 1 2; do
+            if ln -s "$$" "$file" 2>/dev/null; then
+                EGS_LOCKS_HELD+=("$file")
+                taken="true"
+                break
+            fi
+            holder=$(readlink "$file" 2>/dev/null || true)
+            if [ -n "$holder" ] && egs_pid_running "$holder"; then
+                command_line=$(ps -p "$holder" -o args= 2>/dev/null | cut -c1-100) || true
+                echo "❌ Another EGS run is using $key (PID $holder${command_line:+: $command_line})."
+                case "$key" in
+                cluster*) echo "   Two runs on the same cluster break each other." ;;
+                directory*) echo "   Two runs in the same directory overwrite each other's files." ;;
+                kubeconfig*) echo "   install-egs.sh switches the current context of this kubeconfig while it runs." ;;
+                esac
+                echo "   Wait for it to finish, then run this again. If no EGS run is going on, remove the lock: rm $file"
+                exit 1
+            fi
+            # The run that took the lock ended without removing it.
+            echo "ℹ️  Removing a lock left by an earlier run (PID ${holder:-unknown}): $file"
+            rm -f "$file" 2>/dev/null || true
+        done
+        if [ "$taken" != "true" ]; then
+            echo "❌ Could not take the lock $file. If no EGS run is going on, remove it and run again."
             exit 1
         fi
-        # The run that took the lock has ended without removing it.
-        echo "ℹ️  Removing the lock left by an earlier run (PID ${holder:-unknown}): $EGS_LOCK_FILE"
-        rm -f "$EGS_LOCK_FILE" 2>/dev/null || true
-    done
-    echo "❌ Could not take the install lock $EGS_LOCK_FILE. If no install is running, remove it and run again."
-    exit 1
+    done < <(printf '%s\n' "$@" | sort -u)
+    if [ -z "${EGS_LOCK_HOLDER:-}" ] || ! egs_pid_running "$EGS_LOCK_HOLDER"; then
+        export EGS_LOCK_HOLDER="$$"
+    fi
 }
 
 # shellcheck disable=SC2329 # called from the EXIT trap
 egs_lock_release() {
-    if [ "$EGS_LOCK_HELD" = "true" ] && [ "$(readlink "$EGS_LOCK_FILE" 2>/dev/null)" = "$$" ]; then
-        rm -f "$EGS_LOCK_FILE" 2>/dev/null || true
-    fi
-    EGS_LOCK_HELD="false"
+    local file
+    for file in "${EGS_LOCKS_HELD[@]}"; do
+        if [ "$(readlink "$file" 2>/dev/null)" = "$$" ]; then
+            rm -f "$file" 2>/dev/null || true
+        fi
+    done
+    EGS_LOCKS_HELD=()
 }
 
 # Color codes
@@ -174,17 +225,48 @@ print_warning() {
 CLEANUP_PATHS=()
 INSTALL_COMPLETE="false"
 
+# Takes the locks of the clusters this run works on (see egs_lock_acquire), and of the kubeconfig
+# files it reads them from: single-cluster mode switches the current context of its kubeconfig
+# until the run ends, and a context switch by another run would send this one to another cluster.
+install_lock_clusters() {
+    local keys=() i file files=()
+    if [ "$MULTI_CLUSTER" = "true" ] || [ "$REGISTER_WORKER" = "true" ]; then
+        if [ -n "$CONTROLLER_KUBECONFIG" ]; then
+            keys+=("kubeconfig $(realpath "$CONTROLLER_KUBECONFIG" 2>/dev/null || echo "$CONTROLLER_KUBECONFIG")")
+            keys+=("$(egs_cluster_lock_key "$CONTROLLER_KUBECONFIG" "$CONTROLLER_CONTEXT")")
+        fi
+        if [ ${#WORKER_KUBECONFIGS[@]} -eq 0 ] && [ -n "$WORKER_KUBECONFIG" ]; then
+            keys+=("kubeconfig $(realpath "$WORKER_KUBECONFIG" 2>/dev/null || echo "$WORKER_KUBECONFIG")")
+            keys+=("$(egs_cluster_lock_key "$WORKER_KUBECONFIG" "$WORKER_CONTEXT")")
+        fi
+        for i in "${!WORKER_KUBECONFIGS[@]}"; do
+            keys+=("kubeconfig $(realpath "${WORKER_KUBECONFIGS[$i]}" 2>/dev/null || echo "${WORKER_KUBECONFIGS[$i]}")")
+            keys+=("$(egs_cluster_lock_key "${WORKER_KUBECONFIGS[$i]}" "${WORKER_CONTEXTS[$i]:-}")")
+        done
+    else
+        IFS=: read -r -a files <<<"${KUBECONFIG_PATH:-${KUBECONFIG:-$HOME/.kube/config}}"
+        for file in "${files[@]}"; do
+            if [ -n "$file" ]; then
+                keys+=("kubeconfig $(realpath "$file" 2>/dev/null || echo "$file")")
+            fi
+        done
+        keys+=("$(egs_cluster_lock_key "$KUBECONFIG_PATH" "$KUBE_CONTEXT")")
+    fi
+    egs_lock_acquire "${keys[@]}"
+}
+
 register_cleanup_path() {
     [ -n "$1" ] && CLEANUP_PATHS+=("$1")
 }
 
 cleanup() {
     local exit_code=$?
-    egs_lock_release
     # Restore the user's original kubectl context if we changed it (single-cluster mode)
     if [ -n "${ORIGINAL_KUBE_CONTEXT:-}" ] && [ -n "${SWITCHED_CONTEXT:-}" ]; then
         kubectl config use-context "$ORIGINAL_KUBE_CONTEXT" >/dev/null 2>&1 || true
     fi
+    # Only now: the kubeconfig lock covers the context switch until it is undone.
+    egs_lock_release
     # Remove tracked temporary files/directories
     for _p in "${CLEANUP_PATHS[@]}"; do
         [ -n "$_p" ] && rm -rf "$_p" 2>/dev/null || true
@@ -274,7 +356,7 @@ register_worker_cluster() {
         CONTROLLER_CMD="$CONTROLLER_CMD --context $CONTROLLER_CONTEXT"
     fi
 
-    if ! $CONTROLLER_CMD cluster-info --request-timeout="$EGS_CONNECT_TIMEOUT" &>/dev/null; then
+    if ! $CONTROLLER_CMD get --raw /version --request-timeout="$EGS_CONNECT_TIMEOUT" &>/dev/null; then
         print_error "❌ ERROR: Cannot connect to controller cluster"
         print_error "Please verify the controller kubeconfig and context"
         exit 1
@@ -290,7 +372,7 @@ register_worker_cluster() {
             WORKER_CMD="$WORKER_CMD --context $WORKER_CONTEXT"
         fi
 
-        if ! $WORKER_CMD cluster-info --request-timeout="$EGS_CONNECT_TIMEOUT" &>/dev/null; then
+        if ! $WORKER_CMD get --raw /version --request-timeout="$EGS_CONNECT_TIMEOUT" &>/dev/null; then
             print_warning "⚠️  Cannot connect to worker cluster (non-fatal, continuing...)"
         else
             print_success "Worker cluster connectivity verified"
@@ -596,11 +678,14 @@ Notes:
   - Use --register-worker to register a worker cluster with an existing controller (standalone mode)
   - When using --register-worker, controller kubeconfig and cluster name are required
   - Preflight checks: after applying the license and before installing anything, the installer
-    checks the license secret, the workload endpoint settings (aiops.predictorIngressDomain,
-    aiops.predictorAuthUrl) and the IngressClass nginx on each worker, and stops when one is
-    missing. On OpenShift it reads the endpoint settings from the clusters; on other Kubernetes
-    set them in the config (--generate-config, edit, then run with --preserve-config)
-  - Only one install runs at a time: a second run stops while the first one is running
+    checks that each cluster answers, the license secret, the workload endpoint settings
+    (aiops.predictorIngressDomain, aiops.predictorAuthUrl) and the IngressClass nginx on each
+    worker, and stops when one is missing. On OpenShift it reads the endpoint settings from the
+    clusters; on other Kubernetes set them in the config (--generate-config, edit, then run with
+    --preserve-config)
+  - One run at a time per cluster: a run stops while another run on this machine works on one of
+    its clusters, in the same directory, or with the same kubeconfig; runs on other clusters go ahead
+  - A cluster that does not answer is reported after EGS_CONNECT_TIMEOUT (default 10s)
 
 EOF
     exit 0
@@ -855,9 +940,10 @@ if [ ${#MISSING_TOOLS[@]} -gt 0 ]; then
     exit 1
 fi
 
-# One install at a time: stop here if another one is running. The scripts this one starts run
-# under its lock.
-egs_lock_acquire
+# One run at a time per directory: this run copies the installer files and writes the config
+# here. The locks of the clusters follow once they are known; the scripts this one starts share
+# them all.
+egs_lock_acquire "directory $(pwd -P)"
 
 # Save original directory (where user ran curl from) - needed for register_worker_cluster
 ORIGINAL_DIR="$(pwd)"
@@ -866,6 +952,7 @@ ORIGINAL_DIR="$(pwd)"
 # If worker kubeconfig is provided, it will continue with installation
 # Otherwise, it will exit after registration
 if [ "$REGISTER_WORKER" = "true" ]; then
+    install_lock_clusters
     register_worker_cluster
     # If register_worker_cluster didn't exit, it means worker installation should proceed
     # The function sets up the necessary variables and continues
@@ -921,6 +1008,25 @@ if [ "$MULTI_CLUSTER" = "true" ]; then
     
     print_success "Multi-cluster mode validation passed"
     echo ""
+    install_lock_clusters
+
+    # Each cluster answers? One request each, so a cluster that does not answer is reported after
+    # EGS_CONNECT_TIMEOUT instead of the steps below waiting on it.
+    print_info "Checking connectivity to the controller and worker clusters..."
+    if ! kubectl --kubeconfig "$CONTROLLER_KUBECONFIG" ${CONTROLLER_CONTEXT:+--context "$CONTROLLER_CONTEXT"} \
+        --request-timeout="$EGS_CONNECT_TIMEOUT" get --raw /version >/dev/null 2>&1; then
+        print_error "Cannot connect to the controller cluster (kubeconfig $CONTROLLER_KUBECONFIG${CONTROLLER_CONTEXT:+, context $CONTROLLER_CONTEXT})."
+        exit 1
+    fi
+    for i in "${!WORKER_KUBECONFIGS[@]}"; do
+        if ! kubectl --kubeconfig "${WORKER_KUBECONFIGS[$i]}" ${WORKER_CONTEXTS[$i]:+--context "${WORKER_CONTEXTS[$i]}"} \
+            --request-timeout="$EGS_CONNECT_TIMEOUT" get --raw /version >/dev/null 2>&1; then
+            print_error "Cannot connect to worker cluster $((i + 1)) (kubeconfig ${WORKER_KUBECONFIGS[$i]}${WORKER_CONTEXTS[$i]:+, context ${WORKER_CONTEXTS[$i]}})."
+            exit 1
+        fi
+    done
+    print_success "All clusters answer"
+    echo ""
     # For multi-cluster, we'll use component-specific kubeconfigs later
     CURRENT_CONTEXT="multi-cluster"
 else
@@ -945,6 +1051,8 @@ else
         fi
     fi
 
+    install_lock_clusters
+
     # Single-cluster mode: Set kubeconfig if provided
     if [ -n "$KUBECONFIG_PATH" ]; then
         export KUBECONFIG="$KUBECONFIG_PATH"
@@ -967,7 +1075,7 @@ else
     
     # Check cluster connectivity
     print_info "Checking Kubernetes cluster connectivity..."
-    if ! kubectl cluster-info --request-timeout="$EGS_CONNECT_TIMEOUT" &>/dev/null; then
+    if ! kubectl get --raw /version --request-timeout="$EGS_CONNECT_TIMEOUT" &>/dev/null; then
         print_error "Cannot connect to Kubernetes cluster."
         print_info "Please ensure kubectl is configured correctly."
         exit 1
@@ -2294,7 +2402,7 @@ fi
 # Preflight checks, before anything is installed: the license secret, the workload endpoint
 # settings and the ingress class (egs-installer.sh runs them again before installing).
 if [ "$SKIP_CONTROLLER" = "false" ] || [ "$SKIP_UI" = "false" ] || [ "$SKIP_WORKER" = "false" ]; then
-    print_info "🔎 Preflight checks: license, workload endpoint settings, ingress class..."
+    print_info "🔎 Preflight checks: cluster access, license, workload endpoint settings, ingress class..."
     if ./egs-installer.sh "${EGS_INSTALLER_ARGS[@]}" --preflight-only; then
         print_success "Preflight checks passed"
         echo ""

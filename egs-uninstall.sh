@@ -32,10 +32,108 @@ exec > >(tee -a "$output_file") 2>&1
 
 echo "=====================================EGS UnInstaller Script execution started at: $(date)===================================" >> "$output_file"
 
-# Each request of a cluster connectivity check gives up after this long, so a cluster that does not
-# answer is reported within about a minute (kubectl cluster-info makes up to 5 requests) instead of
-# the check waiting forever. Set EGS_CONNECT_TIMEOUT (for example 30s) for slow links.
+# Each cluster connectivity check is a single request (GET /version) that gives up after this long,
+# so a cluster that does not answer is reported after about 10 seconds instead of the check
+# waiting forever. Set EGS_CONNECT_TIMEOUT (for example 30s) for slow links.
 EGS_CONNECT_TIMEOUT="${EGS_CONNECT_TIMEOUT:-10s}"
+
+# ── One run at a time per cluster ───────────────────────────────────────────────────────────
+# Two runs on the same cluster break each other (Helm: "another operation is in progress"), and
+# two runs in the same directory overwrite each other's files. So before it changes anything, a
+# run takes a lock for each cluster it works on (by the API server URL in the kubeconfig) and one
+# for its directory: a symbolic link in EGS_LOCK_DIR (default ${TMPDIR:-/tmp}) whose target is the
+# PID of the run, created in one step. Runs on other clusters from other directories go ahead.
+# install-egs.sh takes the locks, and the scripts it starts share them.
+EGS_LOCK_DIR="${EGS_LOCK_DIR:-${TMPDIR:-/tmp}}"
+EGS_LOCKS_HELD=()
+
+egs_pid_running() {
+    kill -0 "$1" 2>/dev/null || [ -d "/proc/$1" ]
+}
+
+# Prints the lock key of the cluster a context points at, "cluster <API server URL>", read from
+# the kubeconfig without a request to the cluster. An empty kubeconfig or context means kubectl's
+# default. Prints nothing when the context is not there.
+egs_cluster_lock_key() {
+    local args=() server
+    if [ -n "$1" ]; then
+        args+=(--kubeconfig "$1")
+    fi
+    if [ -n "$2" ]; then
+        args+=(--context "$2")
+    fi
+    server=$(kubectl config view "${args[@]}" --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null) || true
+    if [ -n "$server" ]; then
+        echo "cluster $server"
+    fi
+}
+
+# Prints the lock file of a key.
+egs_lock_path() {
+    local name
+    name=$(printf '%s' "$1" | tr -c 'A-Za-z0-9.-' '_')
+    if [ "${#name}" -gt 120 ]; then
+        name="${name:0:100}_$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+    fi
+    echo "$EGS_LOCK_DIR/egs-$name.lock"
+}
+
+# Takes the lock of each key given ("cluster <URL>", "directory <path>", "kubeconfig <path>"), or
+# stops the run when another run holds one. A lock held by the install-egs.sh run that started
+# this script is shared with it.
+egs_lock_acquire() {
+    local key file holder taken command_line
+    while IFS= read -r key; do
+        [ -n "$key" ] || continue
+        file=$(egs_lock_path "$key")
+        holder=$(readlink "$file" 2>/dev/null || true)
+        if [ "$holder" = "$$" ] ||
+            { [ -n "$holder" ] && [ "$holder" = "${EGS_LOCK_HOLDER:-}" ] && egs_pid_running "$holder"; }; then
+            continue
+        fi
+        taken="false"
+        for _ in 1 2; do
+            if ln -s "$$" "$file" 2>/dev/null; then
+                EGS_LOCKS_HELD+=("$file")
+                taken="true"
+                break
+            fi
+            holder=$(readlink "$file" 2>/dev/null || true)
+            if [ -n "$holder" ] && egs_pid_running "$holder"; then
+                command_line=$(ps -p "$holder" -o args= 2>/dev/null | cut -c1-100) || true
+                echo "❌ Another EGS run is using $key (PID $holder${command_line:+: $command_line})."
+                case "$key" in
+                cluster*) echo "   Two runs on the same cluster break each other." ;;
+                directory*) echo "   Two runs in the same directory overwrite each other's files." ;;
+                kubeconfig*) echo "   install-egs.sh switches the current context of this kubeconfig while it runs." ;;
+                esac
+                echo "   Wait for it to finish, then run this again. If no EGS run is going on, remove the lock: rm $file"
+                exit 1
+            fi
+            # The run that took the lock ended without removing it.
+            echo "ℹ️  Removing a lock left by an earlier run (PID ${holder:-unknown}): $file"
+            rm -f "$file" 2>/dev/null || true
+        done
+        if [ "$taken" != "true" ]; then
+            echo "❌ Could not take the lock $file. If no EGS run is going on, remove it and run again."
+            exit 1
+        fi
+    done < <(printf '%s\n' "$@" | sort -u)
+    if [ -z "${EGS_LOCK_HOLDER:-}" ] || ! egs_pid_running "$EGS_LOCK_HOLDER"; then
+        export EGS_LOCK_HOLDER="$$"
+    fi
+}
+
+# shellcheck disable=SC2329 # called from the EXIT trap
+egs_lock_release() {
+    local file
+    for file in "${EGS_LOCKS_HELD[@]}"; do
+        if [ "$(readlink "$file" 2>/dev/null)" = "$$" ]; then
+            rm -f "$file" 2>/dev/null || true
+        fi
+    done
+    EGS_LOCKS_HELD=()
+}
 
 # Function to handle operations that should continue on error
 continue_on_error() {
@@ -422,7 +520,7 @@ kubeslice_pre_check() {
         echo "  context_arg=$context_arg" >&2
         echo "-----------------------------------------" >&2
 
-        cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" $context_arg --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1)
+        cluster_info=$(kubectl get --raw /version --kubeconfig "$kubeconfig_path" $context_arg --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1)
         if [[ $? -ne 0 ]]; then
             echo "❌ Error: Unable to access the kubeslice-controller cluster using kubeconfig '$kubeconfig_path'." >&2 
             echo "Details: $cluster_info" >&2
@@ -495,7 +593,7 @@ kubeslice_pre_check() {
         echo "  GLOBAL_KUBECONTEXT=$GLOBAL_KUBECONTEXT" >&2 
         echo "-----------------------------------------" >&2 
 
-        cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" $context_arg --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1)
+        cluster_info=$(kubectl get --raw /version --kubeconfig "$kubeconfig_path" $context_arg --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1)
         if [[ $? -ne 0 ]]; then
             echo "❌ Error: Unable to access the kubeslice-ui cluster using kubeconfig '$kubeconfig_path'." >&2 
             echo "Details: $cluster_info"
@@ -587,7 +685,7 @@ kubeslice_pre_check() {
             echo "  password=$password" >&2  
             echo "-----------------------------------------" >&2 
 
-            cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" $context_arg --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1)
+            cluster_info=$(kubectl get --raw /version --kubeconfig "$kubeconfig_path" $context_arg --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1)
             if [[ $? -ne 0 ]]; then
                 echo "❌ Error: Unable to access the worker cluster '$worker_name' using kubeconfig '$kubeconfig_path'." >&2 
                 echo "Details: $cluster_info" >&2 
@@ -2424,6 +2522,42 @@ cleanup_resources_and_webhooks() {
 
 
 
+# Prints the lock keys of a run with this config (see egs_lock_acquire): its directory, and the
+# cluster of the global context and of each component in the sections named.
+config_lock_keys() {
+    local yaml_file=$1 section type count i path use_global kubeconfig context resolved_kubeconfig resolved_context
+    shift
+    echo "directory $BASE_PATH"
+    egs_cluster_lock_key "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT"
+    for section in "$@"; do
+        type=$(yq e ".$section | type" "$yaml_file")
+        case "$type" in
+        '!!seq') count=$(yq e ".$section | length" "$yaml_file") ;;
+        '!!map') count=1 ;;
+        *) continue ;;
+        esac
+        for ((i = 0; i < count; i++)); do
+            path=".$section"
+            if [ "$type" = '!!seq' ]; then
+                path=".${section}[$i]"
+            fi
+            use_global=$(yq e "$path.use_global_kubeconfig" "$yaml_file")
+            if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
+                use_global="true"
+            fi
+            kubeconfig=$(yq e "$path.kubeconfig // \"\"" "$yaml_file")
+            context=$(yq e "$path.kubecontext // \"\"" "$yaml_file")
+            resolved_kubeconfig=""
+            resolved_context=""
+            read -r resolved_kubeconfig resolved_context < <(kubeaccess_precheck "lock" "$use_global" \
+                "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$kubeconfig" "$context" false 2>/dev/null) || true
+            if [ -n "$resolved_kubeconfig" ]; then
+                egs_cluster_lock_key "$resolved_kubeconfig" "$resolved_context"
+            fi
+        done
+    done
+}
+
 # Initialize skip flags with default values
 SKIP_PRECHECKS="false"
 SKIP_CONTROLLER_UNINSTALL="false"
@@ -2530,6 +2664,9 @@ if [ -z "$EGS_INPUT_YAML" ]; then
     exit 1
 fi
 
+# Releases the locks this run takes (see egs_lock_acquire), however it ends.
+trap egs_lock_release EXIT
+
 # If an input YAML file is provided, parse it
 if [ -n "$EGS_INPUT_YAML" ]; then
     # Run prerequisite checks if precheck is enabled
@@ -2538,6 +2675,11 @@ if [ -n "$EGS_INPUT_YAML" ]; then
         parse_yaml "$EGS_INPUT_YAML"
         echo " calling validate_paths..."  >&2 
         validate_paths
+        # One run at a time per cluster and per directory: an uninstall during an install (or another
+        # uninstall) on the same cluster breaks both.
+        mapfile -t EGS_LOCK_KEYS < <(config_lock_keys "$EGS_INPUT_YAML" kubeslice_controller_egs \
+            kubeslice_ui_egs kubeslice_worker_egs additional_apps manifests commands)
+        egs_lock_acquire "${EGS_LOCK_KEYS[@]}"
 
         # Pre-prune stale pods in EGS namespaces (prevents API-server overload on re-runs).
         echo "🧹 Pre-uninstall: pruning stale pods in EGS namespaces..." >&2
@@ -2747,7 +2889,7 @@ fi
 
 
 
-trap display_summary EXIT
+trap 'egs_lock_release; display_summary' EXIT
 
 echo "========================================="
 echo "    EGS UnInstaller Script Complete        "
