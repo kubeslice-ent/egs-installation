@@ -10,6 +10,58 @@
 
 set -e
 
+# Each request of a cluster connectivity check gives up after this long, so a cluster that does not
+# answer is reported within about a minute (kubectl cluster-info makes up to 5 requests) instead of
+# the check waiting forever. Set EGS_CONNECT_TIMEOUT (for example 30s) for slow links.
+EGS_CONNECT_TIMEOUT="${EGS_CONNECT_TIMEOUT:-10s}"
+
+# ── One install at a time ───────────────────────────────────────────────────────────────────
+# Two runs at the same time break each other (Helm: "another operation is in progress"). A run
+# takes a lock first: a symbolic link whose target is the PID of the run holding it, created in
+# one step. install-egs.sh takes it, and the scripts it starts run under its lock. Set
+# EGS_LOCK_FILE to use another path.
+EGS_LOCK_FILE="${EGS_LOCK_FILE:-${TMPDIR:-/tmp}/egs-install.lock}"
+EGS_LOCK_HELD="false"
+
+egs_pid_running() {
+    kill -0 "$1" 2>/dev/null || [ -d "/proc/$1" ]
+}
+
+egs_lock_acquire() {
+    local holder
+    holder=$(readlink "$EGS_LOCK_FILE" 2>/dev/null || true)
+    if [ -n "$holder" ] && [ "$holder" = "${EGS_LOCK_HOLDER:-}" ] && egs_pid_running "$holder"; then
+        return 0 # started by the install-egs.sh run that holds the lock
+    fi
+    for _ in 1 2; do
+        if ln -s "$$" "$EGS_LOCK_FILE" 2>/dev/null; then
+            EGS_LOCK_HELD="true"
+            export EGS_LOCK_HOLDER="$$"
+            return 0
+        fi
+        holder=$(readlink "$EGS_LOCK_FILE" 2>/dev/null || true)
+        if [ -n "$holder" ] && egs_pid_running "$holder"; then
+            echo "❌ Another EGS install is already running (PID $holder: $(ps -p "$holder" -o args= 2>/dev/null | cut -c1-100))."
+            echo "   Two runs at the same time break each other. Wait for it to finish, then run this again."
+            echo "   If no install is running, remove the lock and run again: rm $EGS_LOCK_FILE"
+            exit 1
+        fi
+        # The run that took the lock has ended without removing it.
+        echo "ℹ️  Removing the lock left by an earlier run (PID ${holder:-unknown}): $EGS_LOCK_FILE"
+        rm -f "$EGS_LOCK_FILE" 2>/dev/null || true
+    done
+    echo "❌ Could not take the install lock $EGS_LOCK_FILE. If no install is running, remove it and run again."
+    exit 1
+}
+
+# shellcheck disable=SC2329 # called from the EXIT trap
+egs_lock_release() {
+    if [ "$EGS_LOCK_HELD" = "true" ] && [ "$(readlink "$EGS_LOCK_FILE" 2>/dev/null)" = "$$" ]; then
+        rm -f "$EGS_LOCK_FILE" 2>/dev/null || true
+    fi
+    EGS_LOCK_HELD="false"
+}
+
 # Color codes
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -90,6 +142,7 @@ WORKER_OPENSHIFT="false"
 GENERATE_CONFIG_ONLY="false"   # --generate-config / --dry-run: build config then exit (no install)
 PRESERVE_CONFIG="false"        # --preserve-config: reuse an existing egs-installer-config.yaml as-is
 SKIP_DEPENDENCY_CHECK="false"  # --skip-dependency-check: bypass helm-based prerequisite detection
+SKIP_ENDPOINT_CHECK="false"    # --skip-endpoint-check: install without the workload endpoint settings
 LOCAL_REPO=""                  # --local-repo PATH: use a local installer checkout instead of git clone
 
 # GitHub repository details
@@ -127,6 +180,7 @@ register_cleanup_path() {
 
 cleanup() {
     local exit_code=$?
+    egs_lock_release
     # Restore the user's original kubectl context if we changed it (single-cluster mode)
     if [ -n "${ORIGINAL_KUBE_CONTEXT:-}" ] && [ -n "${SWITCHED_CONTEXT:-}" ]; then
         kubectl config use-context "$ORIGINAL_KUBE_CONTEXT" >/dev/null 2>&1 || true
@@ -220,7 +274,7 @@ register_worker_cluster() {
         CONTROLLER_CMD="$CONTROLLER_CMD --context $CONTROLLER_CONTEXT"
     fi
 
-    if ! $CONTROLLER_CMD cluster-info &>/dev/null; then
+    if ! $CONTROLLER_CMD cluster-info --request-timeout="$EGS_CONNECT_TIMEOUT" &>/dev/null; then
         print_error "❌ ERROR: Cannot connect to controller cluster"
         print_error "Please verify the controller kubeconfig and context"
         exit 1
@@ -236,7 +290,7 @@ register_worker_cluster() {
             WORKER_CMD="$WORKER_CMD --context $WORKER_CONTEXT"
         fi
 
-        if ! $WORKER_CMD cluster-info &>/dev/null; then
+        if ! $WORKER_CMD cluster-info --request-timeout="$EGS_CONNECT_TIMEOUT" &>/dev/null; then
             print_warning "⚠️  Cannot connect to worker cluster (non-fatal, continuing...)"
         else
             print_success "Worker cluster connectivity verified"
@@ -414,6 +468,9 @@ Behavior Flags:
   --dry-run                  Same as --generate-config
   --preserve-config          Reuse an existing egs-installer-config.yaml as-is (do not regenerate/overwrite)
   --skip-dependency-check    Bypass helm-based prerequisite detection (PostgreSQL/Controller/UI checks)
+  --skip-endpoint-check      Install even when the workload endpoint settings are missing (endpoint
+                             domain, auth URL, ingress class). Workload endpoints do not work until
+                             they are set. See "Preflight checks" below
   --local-repo PATH          Use a local egs-installation checkout instead of cloning from GitHub
   --branch NAME              Branch of egs-installation to clone (default: main), e.g. release-billings.
                              Fails if the branch cannot be cloned. Ignored with --local-repo
@@ -538,6 +595,12 @@ Notes:
   - Multi-cluster mode (auto-detected): Automatically enabled when both --controller-kubeconfig and --worker-kubeconfig are provided. Allows Controller, UI, and Worker in different clusters, relaxes dependency checks
   - Use --register-worker to register a worker cluster with an existing controller (standalone mode)
   - When using --register-worker, controller kubeconfig and cluster name are required
+  - Preflight checks: after applying the license and before installing anything, the installer
+    checks the license secret, the workload endpoint settings (aiops.predictorIngressDomain,
+    aiops.predictorAuthUrl) and the IngressClass nginx on each worker, and stops when one is
+    missing. On OpenShift it reads the endpoint settings from the clusters; on other Kubernetes
+    set them in the config (--generate-config, edit, then run with --preserve-config)
+  - Only one install runs at a time: a second run stops while the first one is running
 
 EOF
     exit 0
@@ -705,6 +768,10 @@ while [[ $# -gt 0 ]]; do
             SKIP_DEPENDENCY_CHECK="true"
             shift
             ;;
+        --skip-endpoint-check)
+            SKIP_ENDPOINT_CHECK="true"
+            shift
+            ;;
         --local-repo)
             LOCAL_REPO="$2"
             shift 2
@@ -787,6 +854,10 @@ if [ ${#MISSING_TOOLS[@]} -gt 0 ]; then
     print_info "  - jq       (v1.6+, JSON parsing)"
     exit 1
 fi
+
+# One install at a time: stop here if another one is running. The scripts this one starts run
+# under its lock.
+egs_lock_acquire
 
 # Save original directory (where user ran curl from) - needed for register_worker_cluster
 ORIGINAL_DIR="$(pwd)"
@@ -896,7 +967,7 @@ else
     
     # Check cluster connectivity
     print_info "Checking Kubernetes cluster connectivity..."
-    if ! kubectl cluster-info &>/dev/null; then
+    if ! kubectl cluster-info --request-timeout="$EGS_CONNECT_TIMEOUT" &>/dev/null; then
         print_error "Cannot connect to Kubernetes cluster."
         print_info "Please ensure kubectl is configured correctly."
         exit 1
@@ -2162,6 +2233,11 @@ fi
 print_info "🚀 Starting automated installation..."
 echo ""
 
+EGS_INSTALLER_ARGS=(--input-yaml egs-installer-config.yaml)
+if [ "$SKIP_ENDPOINT_CHECK" = "true" ]; then
+    EGS_INSTALLER_ARGS+=(--skip-endpoint-check)
+fi
+
 # Step 1: Apply EGS license (only if Controller is being installed)
 if [ "$NEEDS_LICENSE" = "true" ]; then
     print_info "📜 Step 1/3: Applying EGS license..."
@@ -2213,6 +2289,26 @@ if [ "$NEEDS_LICENSE" = "true" ]; then
 else
     print_info "📜 Step 1/3: Skipping license application (Controller is not being installed)"
     echo ""
+fi
+
+# Preflight checks, before anything is installed: the license secret, the workload endpoint
+# settings and the ingress class (egs-installer.sh runs them again before installing).
+if [ "$SKIP_CONTROLLER" = "false" ] || [ "$SKIP_UI" = "false" ] || [ "$SKIP_WORKER" = "false" ]; then
+    print_info "🔎 Preflight checks: license, workload endpoint settings, ingress class..."
+    if ./egs-installer.sh "${EGS_INSTALLER_ARGS[@]}" --preflight-only; then
+        print_success "Preflight checks passed"
+        echo ""
+    else
+        if [ "$NEEDS_LICENSE" = "true" ]; then
+            print_error "Preflight checks failed, so nothing was installed (the license step ran before the checks)."
+        else
+            print_error "Preflight checks failed, so nothing was installed."
+        fi
+        print_info "Fix what is listed above, then run again. After editing egs-installer-config.yaml, run"
+        print_info "with --preserve-config, or the config is generated again and your edits are replaced."
+        print_info "To install without workload endpoints (they do not work until set): --skip-endpoint-check"
+        exit 1
+    fi
 fi
 
 # Step 1: Install prerequisites (PostgreSQL, Prometheus, GPU Operator)
@@ -2315,7 +2411,7 @@ fi
 if [ "$SKIP_CONTROLLER" = "false" ] || [ "$SKIP_UI" = "false" ] || [ "$SKIP_WORKER" = "false" ]; then
     print_info "📦 Step 3/3: Installing EGS components (Controller, UI, Worker)..."
     echo ""
-    if ./egs-installer.sh --input-yaml egs-installer-config.yaml; then
+    if ./egs-installer.sh "${EGS_INSTALLER_ARGS[@]}"; then
         INSTALL_COMPLETE="true"
         print_success "✅ EGS installation completed successfully!"
         echo ""

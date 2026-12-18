@@ -32,6 +32,11 @@ exec > >(tee -a "$output_file") 2>&1
 
 echo "=====================================EGS UnInstaller Script execution started at: $(date)===================================" >> "$output_file"
 
+# Each request of a cluster connectivity check gives up after this long, so a cluster that does not
+# answer is reported within about a minute (kubectl cluster-info makes up to 5 requests) instead of
+# the check waiting forever. Set EGS_CONNECT_TIMEOUT (for example 30s) for slow links.
+EGS_CONNECT_TIMEOUT="${EGS_CONNECT_TIMEOUT:-10s}"
+
 # Function to handle operations that should continue on error
 continue_on_error() {
     "$@"
@@ -417,7 +422,7 @@ kubeslice_pre_check() {
         echo "  context_arg=$context_arg" >&2
         echo "-----------------------------------------" >&2
 
-        cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" $context_arg 2>&1)
+        cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" $context_arg --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1)
         if [[ $? -ne 0 ]]; then
             echo "❌ Error: Unable to access the kubeslice-controller cluster using kubeconfig '$kubeconfig_path'." >&2 
             echo "Details: $cluster_info" >&2
@@ -490,7 +495,7 @@ kubeslice_pre_check() {
         echo "  GLOBAL_KUBECONTEXT=$GLOBAL_KUBECONTEXT" >&2 
         echo "-----------------------------------------" >&2 
 
-        cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" $context_arg 2>&1)
+        cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" $context_arg --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1)
         if [[ $? -ne 0 ]]; then
             echo "❌ Error: Unable to access the kubeslice-ui cluster using kubeconfig '$kubeconfig_path'." >&2 
             echo "Details: $cluster_info"
@@ -582,7 +587,7 @@ kubeslice_pre_check() {
             echo "  password=$password" >&2  
             echo "-----------------------------------------" >&2 
 
-            cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" $context_arg 2>&1)
+            cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" $context_arg --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1)
             if [[ $? -ne 0 ]]; then
                 echo "❌ Error: Unable to access the worker cluster '$worker_name' using kubeconfig '$kubeconfig_path'." >&2 
                 echo "Details: $cluster_info" >&2 

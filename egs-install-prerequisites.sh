@@ -36,6 +36,58 @@ echo "=====================================EGS Install Prerequisites Script exec
 # Exit immediately if a command exits with a non-zero status
 set -e
 
+# Each request of a cluster connectivity check gives up after this long, so a cluster that does not
+# answer is reported within about a minute (kubectl cluster-info makes up to 5 requests) instead of
+# the check waiting forever. Set EGS_CONNECT_TIMEOUT (for example 30s) for slow links.
+EGS_CONNECT_TIMEOUT="${EGS_CONNECT_TIMEOUT:-10s}"
+
+# ── One install at a time ───────────────────────────────────────────────────────────────────
+# Two runs at the same time break each other (Helm: "another operation is in progress"). A run
+# takes a lock first: a symbolic link whose target is the PID of the run holding it, created in
+# one step. install-egs.sh takes it, and the scripts it starts run under its lock. Set
+# EGS_LOCK_FILE to use another path.
+EGS_LOCK_FILE="${EGS_LOCK_FILE:-${TMPDIR:-/tmp}/egs-install.lock}"
+EGS_LOCK_HELD="false"
+
+egs_pid_running() {
+    kill -0 "$1" 2>/dev/null || [ -d "/proc/$1" ]
+}
+
+egs_lock_acquire() {
+    local holder
+    holder=$(readlink "$EGS_LOCK_FILE" 2>/dev/null || true)
+    if [ -n "$holder" ] && [ "$holder" = "${EGS_LOCK_HOLDER:-}" ] && egs_pid_running "$holder"; then
+        return 0 # started by the install-egs.sh run that holds the lock
+    fi
+    for _ in 1 2; do
+        if ln -s "$$" "$EGS_LOCK_FILE" 2>/dev/null; then
+            EGS_LOCK_HELD="true"
+            export EGS_LOCK_HOLDER="$$"
+            return 0
+        fi
+        holder=$(readlink "$EGS_LOCK_FILE" 2>/dev/null || true)
+        if [ -n "$holder" ] && egs_pid_running "$holder"; then
+            echo "❌ Another EGS install is already running (PID $holder: $(ps -p "$holder" -o args= 2>/dev/null | cut -c1-100))."
+            echo "   Two runs at the same time break each other. Wait for it to finish, then run this again."
+            echo "   If no install is running, remove the lock and run again: rm $EGS_LOCK_FILE"
+            exit 1
+        fi
+        # The run that took the lock has ended without removing it.
+        echo "ℹ️  Removing the lock left by an earlier run (PID ${holder:-unknown}): $EGS_LOCK_FILE"
+        rm -f "$EGS_LOCK_FILE" 2>/dev/null || true
+    done
+    echo "❌ Could not take the install lock $EGS_LOCK_FILE. If no install is running, remove it and run again."
+    exit 1
+}
+
+# shellcheck disable=SC2329 # called from the EXIT trap
+egs_lock_release() {
+    if [ "$EGS_LOCK_HELD" = "true" ] && [ "$(readlink "$EGS_LOCK_FILE" 2>/dev/null)" = "$$" ]; then
+        rm -f "$EGS_LOCK_FILE" 2>/dev/null || true
+    fi
+    EGS_LOCK_HELD="false"
+}
+
 # Print introductory statement
 echo "====================================================="
 echo "           EGS Install Prerequisites Script          "
@@ -264,9 +316,10 @@ validate_kubecontext() {
     fi
 
     # Try to use the context to connect to the cluster
+    echo "🔌 Connecting to the cluster of context '$kubecontext' (gives up after about a minute if it does not answer)..." >&2
     local cluster_info
-    cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" --context "$kubecontext" 2>&1)
-    if [[ $? -ne 0 ]]; then
+    # "if !" keeps set -e from ending the run before the error is printed.
+    if ! cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" --context "$kubecontext" --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1); then
         echo "❌ Error: Kubecontext '$kubecontext' is invalid or cannot connect to the cluster." >&2
         echo "Details: $cluster_info" >&2
         exit 1
@@ -1642,6 +1695,10 @@ if [ -z "$EGS_INPUT_YAML" ]; then
     exit 1
 fi
 
+# One install at a time: stop here if another one is running.
+egs_lock_acquire
+trap egs_lock_release EXIT
+
 # If an input YAML file is provided, parse it
 if [ -n "$EGS_INPUT_YAML" ]; then
     echo "📂 Parsing input YAML file: $EGS_INPUT_YAML"
@@ -1773,7 +1830,7 @@ else
     run_k8s_commands_from_yaml "$EGS_INPUT_YAML"
 fi
 
-trap display_summary EXIT
+trap 'egs_lock_release; display_summary' EXIT
 
 echo "========================================="
 echo "    EGS Install Prerequisites Script Complete        "

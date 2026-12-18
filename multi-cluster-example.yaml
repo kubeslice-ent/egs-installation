@@ -123,6 +123,20 @@ kubeslice_controller_egs:
   skip_on_verify_fail: true                    # If verification fails, do not skip the step
 #### Troubleshooting Settings ####
   enable_troubleshoot: false                   # Enable troubleshooting mode for additional logs and checks
+#### Ingress for the Inference Auth Server (optional) ####
+  # The endpoint ingress on every worker cluster checks each API key by calling the inference auth
+  # server, which runs on this (the controller) cluster as a ClusterIP Service. OpenShift: use the
+  # route the installer prints instead, and leave this off. Other Kubernetes: enable this to have the
+  # installer create an Ingress for it, after the controller is installed, and set each worker's
+  # aiops.predictorAuthUrl to https://<host>/validate (unless set below). The host must resolve to
+  # this cluster's ingress controller from every worker cluster: a DNS record, or external-dns.
+  # See docs/Workload-Endpoints-and-Service-Profiles.md.
+  inference_auth_ingress:
+    enabled: false
+    host: ""                                   # e.g. egs-auth.inference.yourdomain.com (lower case)
+    ingress_class: "nginx"                     # IngressClass of the ingress controller on this cluster
+    tls_secret: ""                             # Secret with the certificate for host, in the controller namespace. Empty: the ingress controller's default certificate (e.g. a wildcard) is used
+    annotations: {}                            # e.g. cert-manager.io/cluster-issuer: letsencrypt-prod (cert-manager then creates tls_secret)
 #### Kubeslice Controller Installation Settings ####
 
 #### Kubeslice UI Installation Settings ####
@@ -228,13 +242,15 @@ kubeslice_worker_egs:
         # cluster's ingress-nginx. See docs/Workload-Endpoints-and-Service-Profiles.md.
         # OpenShift: leave as it is. The installer reads it from the cluster: the domain of the
         # wildcard route to ingress-nginx, or inference.<cluster domain> when there is none yet.
-        # Other Kubernetes: CHANGE THIS.
+        # Other Kubernetes: CHANGE THIS. The installer stops before installing anything while it is
+        # not set (to install without workload endpoints, run it with --skip-endpoint-check).
         predictorIngressDomain: "inference.example.com"
         # URL this cluster's endpoint ingress calls to check an API key: the inference auth server
         # on the controller cluster, path /validate. It must be reachable from here.
         # OpenShift: leave as it is. The installer reads it from the route to the auth server on the
         # controller cluster, or uses https://egs-auth.<apps domain>/validate when there is none yet.
-        # Other Kubernetes: CHANGE THIS.
+        # Other Kubernetes: CHANGE THIS, or enable kubeslice_controller_egs.inference_auth_ingress,
+        # which sets it. The installer stops before installing anything while it is not set.
         predictorAuthUrl: "https://egs-auth.example.com/validate"
       operator:
         env:
@@ -292,13 +308,15 @@ kubeslice_worker_egs:
         # cluster's ingress-nginx. See docs/Workload-Endpoints-and-Service-Profiles.md.
         # OpenShift: leave as it is. The installer reads it from the cluster: the domain of the
         # wildcard route to ingress-nginx, or inference.<cluster domain> when there is none yet.
-        # Other Kubernetes: CHANGE THIS.
+        # Other Kubernetes: CHANGE THIS. The installer stops before installing anything while it is
+        # not set (to install without workload endpoints, run it with --skip-endpoint-check).
         predictorIngressDomain: "inference.example.com"
         # URL this cluster's endpoint ingress calls to check an API key: the inference auth server
         # on the controller cluster, path /validate. It must be reachable from here.
         # OpenShift: leave as it is. The installer reads it from the route to the auth server on the
         # controller cluster, or uses https://egs-auth.<apps domain>/validate when there is none yet.
-        # Other Kubernetes: CHANGE THIS.
+        # Other Kubernetes: CHANGE THIS, or enable kubeslice_controller_egs.inference_auth_ingress,
+        # which sets it. The installer stops before installing anything while it is not set.
         predictorAuthUrl: "https://egs-auth.example.com/validate"
       operator:
         env:
@@ -358,13 +376,15 @@ kubeslice_worker_egs:
         # cluster's ingress-nginx. See docs/Workload-Endpoints-and-Service-Profiles.md.
         # OpenShift: leave as it is. The installer reads it from the cluster: the domain of the
         # wildcard route to ingress-nginx, or inference.<cluster domain> when there is none yet.
-        # Other Kubernetes: CHANGE THIS.
+        # Other Kubernetes: CHANGE THIS. The installer stops before installing anything while it is
+        # not set (to install without workload endpoints, run it with --skip-endpoint-check).
         predictorIngressDomain: "inference.example.com"
         # URL this cluster's endpoint ingress calls to check an API key: the inference auth server
         # on the controller cluster, path /validate. It must be reachable from here.
         # OpenShift: leave as it is. The installer reads it from the route to the auth server on the
         # controller cluster, or uses https://egs-auth.<apps domain>/validate when there is none yet.
-        # Other Kubernetes: CHANGE THIS.
+        # Other Kubernetes: CHANGE THIS, or enable kubeslice_controller_egs.inference_auth_ingress,
+        # which sets it. The installer stops before installing anything while it is not set.
         predictorAuthUrl: "https://egs-auth.example.com/validate"
       operator:
         env:
