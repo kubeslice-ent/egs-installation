@@ -556,20 +556,30 @@ and stops with a list of what is missing:
 
 | Check | Fails when |
 |-------|------------|
+| Cluster access | A cluster the run works on does not answer, or its kubeconfig or context in the config does not work. Each cluster is asked once (one request, `EGS_CONNECT_TIMEOUT`), and the other checks skip a cluster that does not answer. This check cannot be skipped |
 | License | Secret `egs-license-file` is not in `kubeslice-controller` on the controller cluster. The message gives the cluster fingerprint to request a license with ([EGS License Setup](EGS-License-Setup.md)). An expired license only gives a warning |
 | Workload endpoint settings | `aiops.predictorIngressDomain` or `aiops.predictorAuthUrl` of a worker, or `kubeslice.apigw.workloadEndpointDomain`, is empty or still the `example.com` placeholder (on OpenShift the installer fills them in first) |
 | Ingress class | A worker cluster has no IngressClass `nginx` (unless that worker sets `ingress-nginx.enabled: true`), or the controller cluster has none for the auth server Ingress when `kubeslice_controller_egs.inference_auth_ingress` is enabled |
+| Auth server Ingress | `kubeslice_controller_egs.inference_auth_ingress` is enabled, and its host name is not valid, or another Ingress on the controller cluster already has rules for that host (for example one created by hand): delete that one first, or leave the option disabled |
 
 When a check fails, fix it and run again. After editing the generated `egs-installer-config.yaml`,
 run with `--preserve-config` (without it the config is generated again and the edits are replaced).
-`--skip-endpoint-check` skips the endpoint and ingress class checks.
+`--skip-endpoint-check` skips the endpoint, ingress class and auth server Ingress checks.
 
-- **One install at a time:** a second run stops while one is running (lock file
-  `${TMPDIR:-/tmp}/egs-install.lock`; set `EGS_LOCK_FILE` to use another path). If no install is
-  running and the lock is still there, the message tells you how to remove it.
-- **A cluster that does not answer** is reported within about a minute instead of the check waiting
-  forever. Each request gives up after `EGS_CONNECT_TIMEOUT` (default `10s`); set it higher for slow
-  links, for example `EGS_CONNECT_TIMEOUT=30s`.
+- **One run at a time per cluster:** before it changes anything, a run takes a lock for each
+  cluster it works on (by the API server URL in the kubeconfig) and one for its directory. A second
+  run that needs one of them stops, naming the cluster or directory and the run that holds it. Runs
+  on other clusters from other directories go ahead, so one machine or CI runner can install
+  several environments at once. `install-egs.sh` also locks the kubeconfig file whose current
+  context it switches, the scripts it starts share its locks, and `egs-uninstall.sh` takes the same
+  locks. `--preflight-only` changes nothing on the clusters and takes the directory lock only.
+- The locks are files in `${TMPDIR:-/tmp}` (set `EGS_LOCK_DIR` to use another directory), so they
+  cover runs on the same machine only. Two kubeconfigs that reach one cluster through different
+  URLs are not seen as the same cluster, and clusters behind one proxy URL count as one. If no run
+  is going on and a lock is still there, the message gives the command to remove it.
+- **A cluster that does not answer** is reported after `EGS_CONNECT_TIMEOUT` (default `10s`)
+  instead of the check waiting forever: each connectivity check is a single request. Set it higher
+  for slow links, for example `EGS_CONNECT_TIMEOUT=30s`.
 
 ### Using a Local Checkout (`--local-repo`)
 

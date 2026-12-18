@@ -65,7 +65,7 @@ All methods leverage **Helm** for package management, **kubectl** for Kubernetes
 ## ✅ Pre-install Checklist
 
 Have these ready before running either installer. Before it installs anything, the installer checks
-items 1 to 4 and stops with a list of what is missing.
+that every cluster it works on answers, and items 1 to 4, and stops with a list of what is missing.
 
 | # | What | Without it | Check |
 |---|------|------------|-------|
@@ -638,9 +638,12 @@ the end of the summary. Before installing anything it runs the checks of the
 | `--skip-endpoint-check` | Install without the workload endpoint settings and ingress class; endpoints do not work until they are set |
 | `--skip-license-check` | Do not check for the license secret |
 
-Only one install runs at a time: a second run of `egs-installer.sh`, `egs-install-prerequisites.sh`
-or `install-egs.sh` stops while one is running. A cluster that does not answer is reported within
-about a minute (set `EGS_CONNECT_TIMEOUT`, default `10s` per request, for slow links). To upgrade an existing installation with `helm`, and to deploy an AI gateway
+One run at a time per cluster: a run of the installers or of `egs-uninstall.sh` stops when another
+run on this machine is working on one of its clusters, or in the same directory; runs on other
+clusters go ahead ([details](docs/Quick-Install-README.md#preflight-checks)). A cluster that does not
+answer is reported after `EGS_CONNECT_TIMEOUT` (default `10s`; set it higher for slow links).
+
+To upgrade an existing installation with `helm`, and to deploy an AI gateway
 and a model with a service profile, follow the
 [EGS Upgrade and AI Gateway Runbook](docs/EGS-Upgrade-and-AI-Gateway-Runbook.md).
 

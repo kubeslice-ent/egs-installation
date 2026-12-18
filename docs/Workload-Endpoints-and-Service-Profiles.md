@@ -190,17 +190,23 @@ kubeslice_controller_egs:
 ```
 
 It creates Ingress `egs-inference-auth` after installing the controller, and sets
-`aiops.predictorAuthUrl` of every worker to `https://<auth-host>/validate` where it is not set. Name
-a `tls_secret` when the default certificate does not cover `<auth-host>`; with a cert-manager
-annotation, cert-manager creates that secret. Or create the same Ingress yourself once the
-controller is installed:
+`aiops.predictorAuthUrl` of every worker to `https://<auth-host>/validate` where it is not set. The
+Ingress routes `/validate` only (`pathType: Exact`): the workers call nothing else on the auth
+server, so nothing else of it is exposed. Name a `tls_secret` when the default certificate does not
+cover `<auth-host>`; with a cert-manager annotation, cert-manager creates that secret. Or create the
+same Ingress yourself once the controller is installed:
 
 ```bash
 kubectl -n kubeslice-controller create ingress egs-inference-auth --class=nginx \
-  --rule="<auth-host>/*=egs-inference-auth-server:http,tls=<tls-secret>"
+  --rule="<auth-host>/validate=egs-inference-auth-server:http,tls=<tls-secret>"
 ```
 
-(leave out `,tls=<tls-secret>` when the default certificate covers `<auth-host>`).
+(leave out `,tls=<tls-secret>` when the default certificate covers `<auth-host>`; without a `*`
+after the path, the path type is `Exact`).
+
+Use one Ingress per auth host. Before you enable `inference_auth_ingress`, delete an Ingress you
+created by hand for `<auth-host>`: ingress-nginx refuses a second Ingress with the same host and
+path, and the preflight check stops the run while another Ingress has rules for that host.
 
 The URL the workers use is `https://<auth-host>/validate`.
 
@@ -267,9 +273,10 @@ stops with a list of what is missing:
 
 | Check | When |
 |---|---|
+| Every cluster the run works on answers | No answer to one request within `EGS_CONNECT_TIMEOUT` (default `10s`), or its kubeconfig or context in the config does not work. Cannot be skipped |
 | `aiops.predictorIngressDomain` and `aiops.predictorAuthUrl` of every worker it installs, and `kubeslice.apigw.workloadEndpointDomain` | Empty or still the `example.com` placeholder |
 | IngressClass `nginx` on every worker cluster it installs | Missing, unless that worker sets `ingress-nginx.enabled: true` (the worker chart then installs it) |
-| `inference_auth_ingress` (step 3), when enabled | Host name not valid, or its IngressClass missing on the controller cluster |
+| `inference_auth_ingress` (step 3), when enabled | Host name not valid, its IngressClass missing on the controller cluster, or another Ingress there already has rules for the host |
 | Secret `egs-license-file` in the controller namespace, when the run installs the controller, creates projects or registers clusters | Missing: the message gives the cluster fingerprint to request a license with |
 
 To install without workload endpoints, run with `--skip-endpoint-check` (both installers): the
