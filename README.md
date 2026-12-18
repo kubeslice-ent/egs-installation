@@ -850,6 +850,12 @@ cluster_registration:
 ./egs-uninstall.sh --input-yaml egs-installer-config.yaml
 ```
 
+Before it deletes anything, the uninstall asks each cluster it works on once (one request, given up
+after `EGS_CONNECT_TIMEOUT`, default `10s`). If one does not answer or does not accept the
+credentials, it stops with a list and nothing is deleted. To uninstall without a cluster that is gone
+for good, remove its entries from the config, or skip the part that uses it with its `--skip-...`
+option (`./egs-uninstall.sh --help` lists them). The global cluster is always used.
+
 ---
 
 ## 📋 Quick Reference

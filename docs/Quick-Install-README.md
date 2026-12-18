@@ -556,7 +556,7 @@ and stops with a list of what is missing:
 
 | Check | Fails when |
 |-------|------------|
-| Cluster access | A cluster the run works on does not answer, or its kubeconfig or context in the config does not work. Each cluster is asked once (one request, `EGS_CONNECT_TIMEOUT`), and the other checks skip a cluster that does not answer. This check cannot be skipped |
+| Cluster access | A cluster the run works on does not answer or does not accept the credentials, or its kubeconfig or context in the config does not work. Each cluster is asked once (one request, `EGS_CONNECT_TIMEOUT`), and the other checks skip a cluster that does not answer. This check cannot be skipped |
 | License | Secret `egs-license-file` is not in `kubeslice-controller` on the controller cluster. The message gives the cluster fingerprint to request a license with ([EGS License Setup](EGS-License-Setup.md)). An expired license only gives a warning |
 | Workload endpoint settings | `aiops.predictorIngressDomain` or `aiops.predictorAuthUrl` of a worker, or `kubeslice.apigw.workloadEndpointDomain`, is empty or still the `example.com` placeholder (on OpenShift the installer fills them in first) |
 | Ingress class | A worker cluster has no IngressClass `nginx` (unless that worker sets `ingress-nginx.enabled: true`), or the controller cluster has none for the auth server Ingress when `kubeslice_controller_egs.inference_auth_ingress` is enabled |
@@ -579,7 +579,8 @@ run with `--preserve-config` (without it the config is generated again and the e
   is going on and a lock is still there, the message gives the command to remove it.
 - **A cluster that does not answer** is reported after `EGS_CONNECT_TIMEOUT` (default `10s`)
   instead of the check waiting forever: each connectivity check is a single request. Set it higher
-  for slow links, for example `EGS_CONNECT_TIMEOUT=30s`.
+  for slow links, for example `EGS_CONNECT_TIMEOUT=30s`. `egs-uninstall.sh` makes the same check
+  for each cluster it works on before it deletes anything, and stops if one fails.
 
 ### Using a Local Checkout (`--local-repo`)
 

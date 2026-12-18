@@ -273,7 +273,7 @@ stops with a list of what is missing:
 
 | Check | When |
 |---|---|
-| Every cluster the run works on answers | No answer to one request within `EGS_CONNECT_TIMEOUT` (default `10s`), or its kubeconfig or context in the config does not work. Cannot be skipped |
+| Every cluster the run works on answers | No answer to one request within `EGS_CONNECT_TIMEOUT` (default `10s`), the cluster does not accept the credentials, or its kubeconfig or context in the config does not work. Cannot be skipped |
 | `aiops.predictorIngressDomain` and `aiops.predictorAuthUrl` of every worker it installs, and `kubeslice.apigw.workloadEndpointDomain` | Empty or still the `example.com` placeholder |
 | IngressClass `nginx` on every worker cluster it installs | Missing, unless that worker sets `ingress-nginx.enabled: true` (the worker chart then installs it) |
 | `inference_auth_ingress` (step 3), when enabled | Host name not valid, its IngressClass missing on the controller cluster, or another Ingress there already has rules for the host |

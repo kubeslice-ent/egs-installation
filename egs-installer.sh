@@ -3044,7 +3044,7 @@ derive_workload_endpoint_settings() {
         "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
         "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT" false 2>/dev/null) || true
     if [ -n "$ctrl_kubeconfig" ] && [ -n "$ctrl_context" ] && ! cluster_reachable "$ctrl_kubeconfig" "$ctrl_context"; then
-        echo "⚠️  Controller cluster (context $ctrl_context): no answer, nothing read from it: ${CLUSTER_ACCESS_ERROR[$ctrl_kubeconfig|$ctrl_context]}"
+        echo "⚠️  Controller cluster (context $ctrl_context): no access, nothing read from it: ${CLUSTER_ACCESS_ERROR[$ctrl_kubeconfig|$ctrl_context]}"
     elif [ -n "$ctrl_kubeconfig" ] && [ -n "$ctrl_context" ]; then
         ctrl_apps_domain=$(openshift_apps_domain "$ctrl_kubeconfig" "$ctrl_context")
         if [ -n "$ctrl_apps_domain" ] && [ -z "$auth_url" ]; then
@@ -3081,7 +3081,7 @@ derive_workload_endpoint_settings() {
             "$use_global" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
             "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
         if [ -n "$worker_kubeconfig" ] && [ -n "$worker_context" ] && ! cluster_reachable "$worker_kubeconfig" "$worker_context"; then
-            echo "⚠️  $name (context $worker_context): no answer, nothing read from the cluster: ${CLUSTER_ACCESS_ERROR[$worker_kubeconfig|$worker_context]}"
+            echo "⚠️  $name (context $worker_context): no access, nothing read from the cluster: ${CLUSTER_ACCESS_ERROR[$worker_kubeconfig|$worker_context]}"
         elif [ -n "$worker_kubeconfig" ] && [ -n "$worker_context" ]; then
             apps_domain=$(openshift_apps_domain "$worker_kubeconfig" "$worker_context")
             if [ -n "$apps_domain" ]; then
@@ -3406,7 +3406,7 @@ preflight_clusters() {
         if cluster_reachable "${cluster_kubeconfig[$key]}" "${cluster_context[$key]}"; then
             echo "✔️ Cluster of context ${cluster_context[$key]} answers (${used_for[$key]})"
         else
-            preflight_fail access "No answer from the cluster of context ${cluster_context[$key]} ($(get_api_server_url "${cluster_kubeconfig[$key]}" "${cluster_context[$key]}" 2>/dev/null)), used for ${used_for[$key]}: ${CLUSTER_ACCESS_ERROR[$key]}"
+            preflight_fail access "No access to the cluster of context ${cluster_context[$key]} ($(get_api_server_url "${cluster_kubeconfig[$key]}" "${cluster_context[$key]}" 2>/dev/null)), used for ${used_for[$key]}: ${CLUSTER_ACCESS_ERROR[$key]}"
         fi
     done
 }

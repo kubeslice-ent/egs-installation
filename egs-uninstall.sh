@@ -188,12 +188,14 @@ prune_stale_pods_in_namespace() {
     local max_rounds="${PRUNE_POD_MAX_ROUNDS:-300}"
     local round=0
     local stale_count
+    # Each request of these kubectl calls gives up after KUBECTL_REQUEST_TIMEOUT, as in kubectl_retry.
+    local req_timeout="${KUBECTL_REQUEST_TIMEOUT:-60s}"
 
-    if ! kubectl --kubeconfig "$kubeconfig_path" --context "$kubecontext" get namespace "$ns" >/dev/null 2>&1; then
+    if ! kubectl --kubeconfig "$kubeconfig_path" --context "$kubecontext" --request-timeout="$req_timeout" get namespace "$ns" >/dev/null 2>&1; then
         return 0
     fi
 
-    stale_count=$(kubectl --kubeconfig "$kubeconfig_path" --context "$kubecontext" get pods -n "$ns" --no-headers 2>/dev/null \
+    stale_count=$(kubectl --kubeconfig "$kubeconfig_path" --context "$kubecontext" --request-timeout="$req_timeout" get pods -n "$ns" --no-headers 2>/dev/null \
         | awk '$3 ~ /Unknown|Failed|Succeeded|Completed|Error/' | wc -l | tr -d ' ')
     if [[ "${stale_count:-0}" -eq 0 ]]; then
         return 0
@@ -203,7 +205,7 @@ prune_stale_pods_in_namespace() {
 
     while [[ $round -lt $max_rounds ]]; do
         mapfile -t pod_names < <(
-            kubectl --kubeconfig "$kubeconfig_path" --context "$kubecontext" get pods -n "$ns" --no-headers 2>/dev/null \
+            kubectl --kubeconfig "$kubeconfig_path" --context "$kubecontext" --request-timeout="$req_timeout" get pods -n "$ns" --no-headers 2>/dev/null \
                 | awk '$3 ~ /Unknown|Failed|Succeeded|Completed|Error/ {print $1}' | head -n "$batch_size"
         )
         [[ ${#pod_names[@]} -eq 0 ]] && break
@@ -1590,6 +1592,8 @@ display_summary() {
     echo "========================================="
 
     # Summary of all Helm chart uninstallations (including controller, UI, workers, and additional apps)
+    # Only the parts this run removed: parts skipped with --skip-* options are left out, because their
+    # clusters were not checked at the start and one that does not answer would stall the summary.
     echo "🛠️ **Application Uninstallations Summary**:"  >&2
 
     # Helper function to check Helm release status, ensure it is removed, and show resources
@@ -1607,20 +1611,22 @@ display_summary() {
             echo "✔️ Release '$release_name' in namespace '$namespace' has been successfully uninstalled."  >&2
             # Display resources in the namespace after uninstallation
             echo "📋 Resources in namespace '$namespace' after uninstallation:"  >&2
-            kubectl get all --namespace "$namespace" --kubeconfig "$kubeconfig" --context "$kubecontext"
+            kubectl get all --namespace "$namespace" --kubeconfig "$kubeconfig" --context "$kubecontext" \
+                --request-timeout="${KUBECTL_REQUEST_TIMEOUT:-60s}"
         fi
         echo "-----------------------------------------"  >&2
     }
 
     # Kubeslice Controller Uninstallation
-    if [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$KUBESLICE_CONTROLLER_SKIP_INSTALLATION" = "false" ]; then
+    if [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$SKIP_CONTROLLER_UNINSTALL" != "true" ] &&
+        [ "$KUBESLICE_CONTROLLER_SKIP_INSTALLATION" = "false" ]; then
         check_helm_release_uninstalled "$KUBESLICE_CONTROLLER_RELEASE_NAME" "$KUBESLICE_CONTROLLER_NAMESPACE" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT"
     else
         echo "⏩ **Kubeslice Controller** uninstallation was skipped or disabled."  >&2
     fi
 
     # Worker Cluster Uninstallations
-    if [ "$ENABLE_INSTALL_WORKER" = "true" ]; then
+    if [ "$ENABLE_INSTALL_WORKER" = "true" ] && [ "$SKIP_WORKER_UNINSTALL" != "true" ]; then
         for ((i = 0; i < ${#KUBESLICE_WORKERS[@]}; i++)); do
             # Extract variables for each worker cluster
             worker_name=$(yq e ".kubeslice_worker_egs[$i].name" "$EGS_INPUT_YAML")
@@ -1651,7 +1657,7 @@ display_summary() {
     fi
 
     # Additional Application Uninstallations
-    if [ "$ENABLE_INSTALL_ADDITIONAL_APPS" = "true" ]; then
+    if [ "$ENABLE_INSTALL_ADDITIONAL_APPS" = "true" ] && [ "$SKIP_ADDITIONAL_APPS" != "true" ]; then
         for ((i = 0; i < ${#ADDITIONAL_APPS[@]}; i++)); do
             # Extract variables for each additional application
             app_name=$(yq e ".additional_apps[$i].name" "$EGS_INPUT_YAML")
@@ -2558,6 +2564,101 @@ config_lock_keys() {
     done
 }
 
+# ── Cluster access ─────────────────────────────────────────────────────────────────────────────
+# Before it deletes anything, the uninstall asks each cluster it works on once: one request (GET
+# /version, no API discovery) that gives up after EGS_CONNECT_TIMEOUT. If one does not answer or does
+# not accept the credentials, it stops with a list, so nothing is half removed. Without this, each
+# later step waits for a cluster that does not answer: kubectl_retry treats a connection error as
+# transient and tries again for a long time.
+# The clusters: the global one (the stale pod pruning always uses it), the controller cluster for the
+# controller steps, and the clusters of the UI and of each entry in the worker, additional app and
+# manifest lists that this run removes (an entry with skip_installation: true included, because the
+# uninstall still contacts its cluster).
+uninstall_check_clusters() {
+    local yaml_file=$1 section count i name use_global kubeconfig kubecontext component key out
+    local resolved_kubeconfig resolved_context
+    local -a components=() order=() failures=()
+    local -A used_for=() cluster_kubeconfig=() cluster_context=()
+
+    components+=("pruning stale pods|true||")
+    if [ "$SKIP_DELETE_SLICES" != "true" ] ||
+        { [ "$ENABLE_CLUSTER_REGISTRATION" = "true" ] && [ "$SKIP_CLUSTER_UNREGISTRATION" != "true" ]; } ||
+        { [ "$ENABLE_PROJECT_CREATION" = "true" ] && [ "$SKIP_PROJECT_DELETION" != "true" ]; } ||
+        { [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$SKIP_CONTROLLER_UNINSTALL" != "true" ]; }; then
+        components+=("controller|$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG|$KUBESLICE_CONTROLLER_KUBECONFIG|$KUBESLICE_CONTROLLER_KUBECONTEXT")
+    fi
+    if [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$SKIP_UI_UNINSTALL" != "true" ]; then
+        components+=("UI|$KUBESLICE_UI_USE_GLOBAL_KUBECONFIG|$KUBESLICE_UI_KUBECONFIG|$KUBESLICE_UI_KUBECONTEXT")
+    fi
+    for section in kubeslice_worker_egs additional_apps manifests; do
+        case "$section" in
+        kubeslice_worker_egs)
+            if [ "$ENABLE_INSTALL_WORKER" != "true" ] || [ "$SKIP_WORKER_UNINSTALL" = "true" ]; then continue; fi ;;
+        additional_apps)
+            if [ "$ENABLE_INSTALL_ADDITIONAL_APPS" != "true" ] || [ "$SKIP_ADDITIONAL_APPS" = "true" ]; then continue; fi ;;
+        manifests)
+            if [ "$(yq e '.enable_custom_apps // "false"' "$yaml_file")" != "true" ] || [ "$SKIP_CUSTOM_APPS" = "true" ]; then continue; fi ;;
+        esac
+        if [ "$(yq e ".$section | type" "$yaml_file")" != '!!seq' ]; then
+            continue
+        fi
+        count=$(yq e ".$section | length" "$yaml_file")
+        for ((i = 0; i < count; i++)); do
+            name=$(yq e ".${section}[$i].name // .${section}[$i].appname // \"${section}[$i]\"" "$yaml_file")
+            use_global=$(yq e ".${section}[$i].use_global_kubeconfig" "$yaml_file")
+            if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
+                use_global="true"
+            fi
+            kubeconfig=$(yq e ".${section}[$i].kubeconfig // \"\"" "$yaml_file")
+            kubecontext=$(yq e ".${section}[$i].kubecontext // \"\"" "$yaml_file")
+            components+=("$name|$use_global|$kubeconfig|$kubecontext")
+        done
+    done
+
+    # Resolve each part as its step does, and group the parts by cluster.
+    for component in "${components[@]}"; do
+        IFS='|' read -r name use_global kubeconfig kubecontext <<<"$component"
+        resolved_kubeconfig=""
+        resolved_context=""
+        read -r resolved_kubeconfig resolved_context < <(kubeaccess_precheck "cluster access: $name" \
+            "$use_global" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
+        if [ -z "$resolved_kubeconfig" ] || [ -z "$resolved_context" ]; then
+            failures+=("$name: the kubeconfig or context set for it in the config does not work (the context must be in the kubeconfig file).")
+            continue
+        fi
+        key="$resolved_kubeconfig|$resolved_context"
+        if [ -z "${used_for[$key]+set}" ]; then
+            order+=("$key")
+            cluster_kubeconfig[$key]="$resolved_kubeconfig"
+            cluster_context[$key]="$resolved_context"
+        fi
+        used_for[$key]="${used_for[$key]:+${used_for[$key]}, }$name"
+    done
+
+    echo "🔎 Cluster access: one request to each cluster this uninstall works on (gives up after $EGS_CONNECT_TIMEOUT)"
+    for key in "${order[@]}"; do
+        if out=$(kubectl --kubeconfig "${cluster_kubeconfig[$key]}" --context "${cluster_context[$key]}" \
+            --request-timeout="$EGS_CONNECT_TIMEOUT" get --raw /version 2>&1 >/dev/null) || [[ "$out" == *"(Forbidden)"* ]]; then
+            echo "✔️ Cluster of context ${cluster_context[$key]} answers (${used_for[$key]})"
+        else
+            out=$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -n 1)
+            failures+=("No access to the cluster of context ${cluster_context[$key]} ($(get_api_server_url "${cluster_kubeconfig[$key]}" "${cluster_context[$key]}" 2>/dev/null)), used for ${used_for[$key]}: ${out:-no answer}")
+        fi
+    done
+    if [ "${#failures[@]}" -gt 0 ]; then
+        echo "❌ Cluster access check failed, so nothing was deleted:"
+        for out in "${failures[@]}"; do
+            echo "  - $out"
+        done
+        echo "  Check the kubeconfig and context set for these clusters, and that this machine reaches their"
+        echo "  API servers (for a slow link, set EGS_CONNECT_TIMEOUT, for example 30s). To leave out a cluster"
+        echo "  that is gone for good, remove its entries from $yaml_file or use the --skip-... option of the"
+        echo "  part that uses it (see --help). The global cluster (global_kubeconfig, global_kubecontext) is"
+        echo "  always used."
+        exit 1
+    fi
+}
+
 # Initialize skip flags with default values
 SKIP_PRECHECKS="false"
 SKIP_CONTROLLER_UNINSTALL="false"
@@ -2680,6 +2781,8 @@ if [ -n "$EGS_INPUT_YAML" ]; then
         mapfile -t EGS_LOCK_KEYS < <(config_lock_keys "$EGS_INPUT_YAML" kubeslice_controller_egs \
             kubeslice_ui_egs kubeslice_worker_egs additional_apps manifests commands)
         egs_lock_acquire "${EGS_LOCK_KEYS[@]}"
+        # Each cluster this run works on must answer before anything is deleted.
+        uninstall_check_clusters "$EGS_INPUT_YAML"
 
         # Pre-prune stale pods in EGS namespaces (prevents API-server overload on re-runs).
         echo "🧹 Pre-uninstall: pruning stale pods in EGS namespaces..." >&2
