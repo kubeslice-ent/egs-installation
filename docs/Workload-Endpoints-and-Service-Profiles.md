@@ -17,10 +17,11 @@ worker cluster, and stops with a list of what is missing (step 5, "Preflight che
 
 Status of this guide: steps 1 to 4 describe what runs on the OpenShift development clusters, where
 the features were tested end to end. Other Kubernetes (step 1, option B) was run on LKE with 1.19.0:
-ingress-nginx, external-dns, cert-manager and a wildcard certificate, with the auth server Ingress
-created by hand. The installer option for that Ingress (`inference_auth_ingress`, step 3)
-creates the same Ingress; it was tested against a local cluster only. The bundled ingress controller
-(`ingress-nginx.enabled` in the worker chart) was not tested.
+external-dns, cert-manager, a wildcard certificate and an ingress-nginx not installed with the
+command in step 1, with the auth server Ingress created by hand. The installer option for that
+Ingress (`inference_auth_ingress`, step 3) creates the same Ingress; it was tested against a local
+cluster only. The bundled ingress controller (`ingress-nginx.enabled` in the worker chart) was not
+tested.
 
 ## Names used below
 
