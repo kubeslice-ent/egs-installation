@@ -634,7 +634,7 @@ the end of the summary. Before installing anything it runs the checks of the
 
 | Option | Effect |
 |--------|--------|
-| `--preflight-only` | Run the checks (and fill in the endpoint settings on OpenShift), then stop |
+| `--preflight-only` | Run the checks, then stop without installing anything. Like a full run, it first writes into the config any unset endpoint setting it can work out: on OpenShift, and each worker's auth URL when `inference_auth_ingress` is enabled |
 | `--skip-endpoint-check` | Install without the workload endpoint settings and ingress class; endpoints do not work until they are set |
 | `--skip-license-check` | Do not check for the license secret |
 
