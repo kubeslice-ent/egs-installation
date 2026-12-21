@@ -34,16 +34,19 @@ The EGS Quick Installer provides a **one-command installation** experience for E
    - Install `yq` from its GitHub release, not as a snap: the snap cannot read files under `/tmp`, and takes about 0.1 s to start on each call, against a few ms for the release binary (the scripts call `yq` once for each setting they read). On ARM, use `yq_linux_arm64` in place of `yq_linux_amd64` below.
 
      ```bash
+     # --connect-timeout and --retry: when one of GitHub's download addresses does not answer,
+     # curl moves on to the next after 5 s instead of waiting for minutes.
+
      # With sudo:
-     sudo curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /usr/local/bin/yq && sudo chmod +x /usr/local/bin/yq
+     sudo curl -fsSL --connect-timeout 10 --retry 3 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /usr/local/bin/yq && sudo chmod +x /usr/local/bin/yq
 
      # Or without sudo. Ubuntu puts ~/.local/bin first in the PATH at login when the folder exists,
      # so if it is new, log in again or run: export PATH="$HOME/.local/bin:$PATH"
-     mkdir -p ~/.local/bin && curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o ~/.local/bin/yq && chmod +x ~/.local/bin/yq
+     mkdir -p ~/.local/bin && curl -fsSL --connect-timeout 10 --retry 3 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o ~/.local/bin/yq && chmod +x ~/.local/bin/yq
 
      # Check that the yq in use is a release binary, of whatever version it reports:
      hash -r; y=$(command -v yq); v=$("$y" --version 2>/dev/null | awk '{print $NF}')
-     sums=$(curl -fsSL "https://github.com/mikefarah/yq/releases/download/$v/checksums-bsd")
+     sums=$(curl -fsSL --connect-timeout 10 --retry 3 "https://github.com/mikefarah/yq/releases/download/$v/checksums-bsd")
      grep -qxF "SHA256 (yq_linux_amd64) = $(sha256sum "$y" | cut -d' ' -f1)" <<< "$sums" && echo "OK: $y is release $v" || echo "Not the release binary: $y"
      ```
 5. **Not on OpenShift?** Set the workload endpoint values (`aiops.predictorIngressDomain`, `aiops.predictorAuthUrl`, `kubeslice.apigw.workloadEndpointDomain`) yourself, and have ingress-nginx (IngressClass `nginx`) on every worker cluster. The installer reads the values from the cluster on OpenShift only, and **stops before installing anything while one is missing**: see [Workload Endpoint Settings](#workload-endpoint-settings-openshift) and the [Pre-install Checklist](../README.md#-pre-install-checklist). Not using workload endpoints? Add `--skip-endpoint-check`.
