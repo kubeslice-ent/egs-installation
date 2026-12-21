@@ -41,9 +41,10 @@ The EGS Quick Installer provides a **one-command installation** experience for E
      # so if it is new, log in again or run: export PATH="$HOME/.local/bin:$PATH"
      mkdir -p ~/.local/bin && curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o ~/.local/bin/yq && chmod +x ~/.local/bin/yq
 
-     # Check that the yq in use is the release binary:
-     sums=$(curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/checksums-bsd)
-     hash -r; grep -qxF "SHA256 (yq_linux_amd64) = $(sha256sum "$(command -v yq)" | cut -d' ' -f1)" <<< "$sums" && echo "OK: $(command -v yq)" || echo "Not the release binary: $(command -v yq)"
+     # Check that the yq in use is a release binary, of whatever version it reports:
+     hash -r; y=$(command -v yq); v=$("$y" --version 2>/dev/null | awk '{print $NF}')
+     sums=$(curl -fsSL "https://github.com/mikefarah/yq/releases/download/$v/checksums-bsd")
+     grep -qxF "SHA256 (yq_linux_amd64) = $(sha256sum "$y" | cut -d' ' -f1)" <<< "$sums" && echo "OK: $y is release $v" || echo "Not the release binary: $y"
      ```
 5. **Not on OpenShift?** Set the workload endpoint values (`aiops.predictorIngressDomain`, `aiops.predictorAuthUrl`, `kubeslice.apigw.workloadEndpointDomain`) yourself, and have ingress-nginx (IngressClass `nginx`) on every worker cluster. The installer reads the values from the cluster on OpenShift only, and **stops before installing anything while one is missing**: see [Workload Endpoint Settings](#workload-endpoint-settings-openshift) and the [Pre-install Checklist](../README.md#-pre-install-checklist). Not using workload endpoints? Add `--skip-endpoint-check`.
 
