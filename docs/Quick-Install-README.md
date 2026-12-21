@@ -30,9 +30,22 @@ The EGS Quick Installer provides a **one-command installation** experience for E
 2. **kubectl**: Configured and connected to your cluster
 3. **EGS License**: Valid license file (`egs-license.yaml` in current directory) - **Only required when installing Controller. Not required for UI, Worker, or prerequisites (PostgreSQL, Prometheus, GPU Operator).** In multi-cluster mode, the license is automatically applied to the controller cluster.
 4. **Required Tools**: `yq` (v4.44.2+), `helm` (v3.15.0+), `kubectl` (v1.23.6+), `jq` (v1.6+), `git`
-5. **Not on OpenShift?** Set the workload endpoint values (`aiops.predictorIngressDomain`, `aiops.predictorAuthUrl`, `kubeslice.apigw.workloadEndpointDomain`) yourself, and have ingress-nginx (IngressClass `nginx`) on every worker cluster. The installer reads the values from the cluster on OpenShift only, and **stops before installing anything while one is missing**: see [Workload Endpoint Settings](#workload-endpoint-settings-openshift) and the [Pre-install Checklist](../README.md#-pre-install-checklist). Not using workload endpoints? Add `--skip-endpoint-check`.
    - The installer checks these **up front and aborts before downloading anything** if `git`, `kubectl`, `yq`, or `jq` is missing.
-   - Reliable `yq` install (avoids snap's `/tmp` confinement, and its start-up time of about 0.1 s per call: the scripts call `yq` once for each setting they read): `curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq`
+   - Install `yq` from its GitHub release, not as a snap: the snap cannot read files under `/tmp`, and takes about 0.1 s to start on each call, against a few ms for the release binary (the scripts call `yq` once for each setting they read). On ARM, use `yq_linux_arm64` in place of `yq_linux_amd64` below.
+
+     ```bash
+     # With sudo:
+     sudo curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /usr/local/bin/yq && sudo chmod +x /usr/local/bin/yq
+
+     # Or without sudo. Ubuntu puts ~/.local/bin first in the PATH at login when the folder exists,
+     # so if it is new, log in again or run: export PATH="$HOME/.local/bin:$PATH"
+     mkdir -p ~/.local/bin && curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o ~/.local/bin/yq && chmod +x ~/.local/bin/yq
+
+     # Check that the yq in use is the release binary:
+     sums=$(curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/checksums-bsd)
+     hash -r; grep -qxF "SHA256 (yq_linux_amd64) = $(sha256sum "$(command -v yq)" | cut -d' ' -f1)" <<< "$sums" && echo "OK: $(command -v yq)" || echo "Not the release binary: $(command -v yq)"
+     ```
+5. **Not on OpenShift?** Set the workload endpoint values (`aiops.predictorIngressDomain`, `aiops.predictorAuthUrl`, `kubeslice.apigw.workloadEndpointDomain`) yourself, and have ingress-nginx (IngressClass `nginx`) on every worker cluster. The installer reads the values from the cluster on OpenShift only, and **stops before installing anything while one is missing**: see [Workload Endpoint Settings](#workload-endpoint-settings-openshift) and the [Pre-install Checklist](../README.md#-pre-install-checklist). Not using workload endpoints? Add `--skip-endpoint-check`.
 
 ### 📝 Registration Required
 
