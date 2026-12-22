@@ -1147,8 +1147,8 @@ parse_yaml() {
         TELEMETRY_ENABLED=$(yq e ".cluster_registration[$i].telemetry.enabled" "$yaml_file")
         TELEMETRY_ENDPOINT=$(yq e ".cluster_registration[$i].telemetry.endpoint" "$yaml_file")
         TELEMETRY_PROVIDER=$(yq e ".cluster_registration[$i].telemetry.telemetryProvider" "$yaml_file")
-        GEO_LOCATION_PROVIDER=$(yq e ".cluster_registration[$i].geoLocation.cloudProvider" "$yaml_file")
-        GEO_LOCATION_REGION=$(yq e ".cluster_registration[$i].geoLocation.cloudRegion" "$yaml_file")
+        GEO_LOCATION_PROVIDER=$(normalize_cloud_provider "$(yq e ".cluster_registration[$i].geoLocation.cloudProvider" "$yaml_file")")
+        GEO_LOCATION_REGION=$(yq e ".cluster_registration[$i].geoLocation.cloudRegion // \"\"" "$yaml_file")
         KUBESLICE_CLUSTER_REGISTRATIONS+=("$CLUSTER_NAME|$PROJECT_NAME|$TELEMETRY_ENABLED|$TELEMETRY_ENDPOINT|$TELEMETRY_PROVIDER|$GEO_LOCATION_PROVIDER|$GEO_LOCATION_REGION")
     done
 
@@ -2044,6 +2044,7 @@ spec:
       cloudProvider: "$geo_location_provider"
       cloudRegion: "$geo_location_region"
 EOF
+        set_optional_cluster_properties "$cluster_name" "$INSTALLATION_FILES_PATH/${cluster_name}_cluster.yaml"
 
         kubectl apply -f "$INSTALLATION_FILES_PATH/${cluster_name}_cluster.yaml" --kubeconfig $kubeconfig_path $context_arg -n kubeslice-$project_name
         echo "🔍 Verifying cluster registration for '$cluster_name'..."
@@ -2054,6 +2055,239 @@ EOF
         echo "-----------------------------------------"
     done
     echo "✔️ Cluster registration in controller cluster complete."
+}
+
+# Map cluster_registration[].geoLocation.cloudProvider to a cloud type the EGS UI knows. Edit Cluster only offers
+# AWS, GCP, AZURE, ORACLE, AKAMAI (linode), DATACENTER, EDGE, RANCHER, OPENSHIFT, KIND and OTHER; any other value
+# (e.g. "k3s") shows as a blank, required field there. Known values pass through unchanged.
+normalize_cloud_provider() {
+    local provider="$1"
+    if [ -z "$provider" ] || [ "$provider" = "null" ]; then
+        echo ""
+        return
+    fi
+    case "$(echo "$provider" | tr '[:lower:]' '[:upper:]')" in
+        AWS|GCP|AZURE|ORACLE|AKAMAI|LINODE|DATACENTER|EDGE|RANCHER|OPENSHIFT|KIND|OTHER) echo "$provider" ;;
+        EKS) echo "AWS" ;;
+        GKE) echo "GCP" ;;
+        AKS) echo "AZURE" ;;
+        OCI|OKE) echo "ORACLE" ;;
+        LKE) echo "AKAMAI" ;;
+        RKE|RKE2) echo "RANCHER" ;;
+        OCP) echo "OPENSHIFT" ;;
+        K3S|K8S|KUBEADM|MICROK8S|MINIKUBE|VANILLA|VM|BAREMETAL|BARE-METAL|ONPREM|ON-PREM|ON-PREMISE|ON-PREMISES) echo "DATACENTER" ;;
+        *)
+            echo "⚠️  cloudProvider '$provider' is not a cloud type the EGS UI knows; registering it as OTHER" >&2
+            echo "OTHER"
+            ;;
+    esac
+}
+
+# Cloud regions the EGS UI knows (kubeslice-ui src/constants/AvailabilityZone.json):
+# CLOUD|region key|latitude|longitude|aliases (;-separated: display names, and for ORACLE the OCI region IDs).
+# The UI places a cluster on the map from geoLocation.latitude/longitude, or else from this region list.
+egs_cloud_regions() {
+    cat <<'REGIONS'
+AWS|us-east-1|37.9268|-78.0249|N. Virginia;US East (N. Virginia)
+AWS|us-east-2|40.4173|-82.9071|Ohio;US East (Ohio)
+AWS|us-west-1|38.8375|-120.8958|N. California;US West (N. California)
+AWS|us-west-2|43.8041|-120.5542|Oregon;US West (Oregon)
+AWS|ca-central-1|44.828|-79.6345|Canada;Canada (Central)
+AWS|eu-north-1|59.3293|18.0686|Stockholm;EU (Stockholm)
+AWS|eu-west-1|53.3498|-6.2603|Ireland;EU (Ireland)
+AWS|eu-west-2|51.5072|0.1276|London;EU (London)
+AWS|eu-west-3|48.8566|2.3522|Paris;EU (Paris)
+AWS|eu-central-1|50.1109|8.6821|Frankfurt;EU (Frankfurt)
+AWS|eu-south-1|45.4642|9.19|Milan;EU (Milan)
+AWS|af-south-1|-33.9249|18.4241|Cape Town;Africa (Cape Town)
+AWS|ap-northeast-1|35.6762|139.6503|Tokyo;Asia Pacific (Tokyo)
+AWS|ap-northeast-2|37.5665|126.978|Seoul;Asia Pacific (Seoul)
+AWS|ap-northeast-3|34.6937|135.5023|Osaka;Asia Pacific (Osaka-Local)
+AWS|ap-southeast-1|1.3521|103.8198|Singapore;Asia Pacific (Singapore)
+AWS|ap-southeast-2|-33.8688|151.2093|Sydney;Asia Pacific (Sydney)
+AWS|ap-southeast-3|-6.2088|106.8456|Jakarta;Asia Pacific (Jakarta)
+AWS|ap-east-1|22.3193|114.1694|Hong Kong;Asia Pacific (Hong Kong)
+AWS|ap-south-1|19.076|72.8777|Mumbai;Asia Pacific (Mumbai)
+AWS|sa-east-1|23.5558|-46.6396|São Paulo;South America (São Paulo)
+AWS|me-south-1|26.0667|50.5577|Bahrain;Middle East (Bahrain)
+AWS|cn-north-1|39.9042|116.4074|Beijing;China (Beijing)
+AWS|cn-northwest-1|38.4712|106.2587|Ningxia;China (Ningxia)
+GCP|asia-east1|24.215288498483577|121.27996830735864|Taiwan
+GCP|asia-east2|22.3193|114.1694|Hong Kong
+GCP|asia-northeast1|35.6762|139.6503|Tokyo
+GCP|asia-northeast2|34.70693593785524|135.5042314902891|Osaka
+GCP|asia-northeast3|37.56229581995371|126.97580949475972|Seoul
+GCP|asia-south1|19.094526780918528|72.86675776272101|Mumbai
+GCP|asia-southeast1|1.3521|103.8198|Singapore
+GCP|australia-southeast1|-33.86731404182794|151.18463233263566|Sydney
+GCP|europe-north1|60.28289026552736|25.001462931506335|Finland
+GCP|europe-west1|50.85422887627607|4.4437897191301285|Belgium
+GCP|europe-west2|51.50591213640391|-0.1366236833488265|London
+GCP|europe-west3|50.115844410362634|8.674323017207001|Frankfurt
+GCP|europe-west4|52.38908637392587|4.812120338129518|Netherlands
+GCP|europe-west6|47.377201184936695|8.54460975953265|Zürich
+GCP|northamerica-northeast1|45.50552693854712|-73.59778672658479|Montréal
+GCP|southamerica-east1|-23.555076719683868|-46.65987588815414|São Paulo
+GCP|us-central1|41.66258441071876|-93.70334605557146|Iowa
+GCP|us-east1|34.03014568126607|-81.04797664546071|South Carolina
+GCP|us-east4|38.89726447390096|-77.19489190318338|Northern Virginia
+GCP|us-west1|45.50290897526292|-122.78220186971907|Oregon
+GCP|us-west2|34.061128110475146|-118.3087673057764|Los Angeles
+GCP|us-west3|40.76176596761604|-111.89473767645073|Salt Lake City
+AZURE|brazilsouth|-25.4342|-49.2663|Brazil outh Region
+AZURE|canadacentral|62.24|-96.28|Nunavut
+AZURE|centralus|38.0998|-86.1586|Iowa
+AZURE|eastus|40.7128|-74.006|New York
+AZURE|eastus2|41.8781|-87.6298|Chicago
+AZURE|southcentralus|29.9511|-90.0715|New Orleans
+AZURE|usgovvirginia|36.32|-75.15|Virginia
+AZURE|westus2|34.0522|-118.2437|Los Angeles
+AZURE|westus3|37.3382|-121.88|San Jose
+AZURE|francecentral|47.7982|3.5738|Auxerre
+AZURE|germanywestcentral|50.12112775256798|8.685995989891744|Frankfurte
+AZURE|northeurope|55.67841046341187|12.568759919456173|Copenhagen
+AZURE|norwayeast|59.91856996375858|10.75489905044746|Oslo
+AZURE|uksouth|51.50933113947158|-0.13387710154066185|London
+AZURE|westeurope|40.42584860987566|-3.7028899215330497|Madrid
+AZURE|swedencentral|63.17905380568344|14.63464595427348|Ostersund
+AZURE|southafricanorth|-26.189079037339706|28.01633479966963|Johannesburg
+AZURE|australiaeast|-27.36235047720562|152.9451006123243|Brisbane
+AZURE|centralindia|21.161912695225944|79.05810755296415|Nagpur
+AZURE|japaneast|35.697642040374504|139.7470362003654|Tokyo
+AZURE|koreacentral|36.341926456595175|127.43139708324996|Daejeon
+AZURE|southeastasia|1.3829467668673159|103.81706164860127|Singapore
+AZURE|eastasia|31.260705867165463|121.42123432581256|Hong Kong
+AZURE|chinanorth3|39.888005215506105|116.51153822630125|Beiging
+ORACLE|useast|39.0438|-77.4874|US East
+ORACLE|us-ashburn-1|39.0438|-77.4874|US Ashburn
+ORACLE|uswest(phoenix)|33.4484|-112.074|US West Phoenix;us-phoenix-1
+ORACLE|uswest(sanjose)|37.3382|-121.8863|US West San Jose;us-sanjose-1
+ORACLE|canadasoutheast(montreal)|45.5017|-73.5673|Canada Southeast Montreal;ca-montreal-1
+ORACLE|canadasoutheast(toronto)|43.65107|-79.347015|Canada Southeast Toronto;ca-toronto-1
+ORACLE|uksouth|51.5072|-0.1276|UK South;uk-london-1
+ORACLE|ukwest|51.5842|-3.0|UK West;uk-cardiff-1
+ORACLE|germanycentral|50.1109|8.6821|Germany Central;eu-frankfurt-1
+ORACLE|switzerlandnorth|47.3769|8.5417|Switzerland North;eu-zurich-1
+ORACLE|netherlandsnorthwest|52.3676|4.9041|Netherlands Northwest;eu-amsterdam-1
+ORACLE|francesouth|43.2965|5.3698|France South;eu-marseille-1
+ORACLE|italynorthwest|45.4642|9.19|Italy Northwest;eu-milan-1
+ORACLE|swedencentral|59.3293|18.0686|Sweden Central;eu-stockholm-1
+ORACLE|saudiarabiawest|21.4858|39.1925|Saudi Arabia West;me-jeddah-1
+ORACLE|uaeeast|25.2048|55.2708|UAE East;me-dubai-1
+ORACLE|uaecentral|24.4539|54.3773|UAE Central;me-abudhabi-1
+ORACLE|israelcentral|31.7683|35.2137|Israel Central;il-jerusalem-1
+ORACLE|southafricacentral|-26.2041|28.0473|South Africa Central;af-johannesburg-1
+ORACLE|brazileast|-23.5505|-46.6333|Brazil East;sa-saopaulo-1
+ORACLE|brazilsoutheast|-23.0263|-46.9819|Brazil Southeast;sa-vinhedo-1
+ORACLE|chilecentral|-33.4489|-70.6693|Chile Central;sa-santiago-1
+ORACLE|japaneast|35.6762|139.6503|Japan East;ap-tokyo-1
+ORACLE|japancentral|34.6937|135.5023|Japan Central;ap-osaka-1
+ORACLE|southkoreacentral|37.5665|126.978|South Korea Central;ap-seoul-1
+ORACLE|southkoreanorth|37.8813|127.73|South Korea North;ap-chuncheon-1
+ORACLE|australiaeast|-33.8688|151.2093|Australia East;ap-sydney-1
+ORACLE|australiasoutheast|-37.8136|144.9631|Australia Southeast;ap-melbourne-1
+ORACLE|indiawest|19.076|72.8777|India West;ap-mumbai-1
+ORACLE|indiasouth|17.385|78.4867|India South;ap-hyderabad-1
+ORACLE|singapore|1.3521|103.8198|Singapore;ap-singapore-1
+AKAMAI|ap-west|19.07609|72.877426|Mumbai, IN
+AKAMAI|ca-central|43.6532|-79.347015|Toronto, CA
+AKAMAI|ap-southeast|-33.8688|151.2093|Sydney, AU
+AKAMAI|us-iad|38.9072|-77.0369|Washington, DC
+AKAMAI|us-ord|41.8781|-87.6298|Chicago, IL
+AKAMAI|fr-par|48.8566|2.3522|Paris, FR
+AKAMAI|us-sea|47.6061|-122.3328|Seattle, WA
+AKAMAI|se-sto|59.3293|18.06886|Stockholm, SE
+AKAMAI|jp-osa|34.6937|135.5023|Osaka, JP
+AKAMAI|it-mil|45.4642|9.19|Milan, IT
+AKAMAI|us-central|32.7767|-96.797|Dallas, TX
+AKAMAI|us-west|37.5485|-121.9886|Fremont, CA
+AKAMAI|us-southeast|33.7488|-84.3877|Atlanta, GA
+AKAMAI|us-east|40.7357|-74.1724|Newark, NJ
+AKAMAI|eu-west|51.5072|0.1276|London, UK
+AKAMAI|ap-south|1.3521|103.8198|Singapore, SG
+AKAMAI|eu-central|50.1109|8.6821|Frankfurt, DE
+AKAMAI|ap-northeast|35.6762|139.6503|Tokyo, JP
+REGIONS
+}
+
+# Resolve a cluster's region for the UI. Prints "cloudRegion|latitude|longitude" (any may be empty).
+#   Public clouds (AWS, GCP, AZURE, ORACLE, AKAMAI): the region is matched case/space-insensitively against the
+#   region key or an alias (e.g. "East US" -> eastus, "ap-mumbai-1" -> indiawest) and the key is used, with its
+#   coordinates as the default location.
+#   DATACENTER, EDGE, RANCHER, OPENSHIFT, KIND, OTHER: cloudRegion is "Custom" (what the UI itself sets); if a
+#   known region or city name of any cloud is given (e.g. "us-east-1", "Mumbai"), its coordinates are used.
+resolve_cloud_region() {
+    local provider="$1" region="$2" cloud match
+    cloud=$(echo "$provider" | tr '[:lower:]' '[:upper:]')
+    [ "$cloud" = "LINODE" ] && cloud="AKAMAI"
+    case "$cloud" in
+        AWS|GCP|AZURE|ORACLE|AKAMAI) ;;
+        "") echo "${region}||"; return ;;
+        *) cloud="" ;;
+    esac
+    match=""
+    if [ -n "$region" ] && [ "$region" != "null" ]; then
+        match=$(egs_cloud_regions | awk -F'|' -v c="$cloud" -v r="$region" '
+            function norm(s) { s = tolower(s); gsub(/[ \t]/, "", s); return s }
+            BEGIN { r = norm(r) }
+            c != "" && $1 != c { next }
+            { n = split($5, a, ";"); hit = (norm($2) == r); for (i = 1; i <= n && !hit; i++) if (norm(a[i]) == r) hit = 1 }
+            hit { print $2 "|" $3 "|" $4; exit }')
+    fi
+    if [ -n "$cloud" ]; then
+        if [ -n "$match" ]; then
+            echo "$match"
+        else
+            if [ -n "$region" ] && [ "$region" != "null" ]; then
+                echo "⚠️  cloudRegion '$region' is not a $cloud region the EGS UI knows; set geoLocation.latitude/longitude to place the cluster on the map" >&2
+            fi
+            echo "${region}||"
+        fi
+    else
+        if [ -z "$match" ] && [ -n "$region" ] && [ "$region" != "null" ] && [ "$(echo "$region" | tr '[:upper:]' '[:lower:]')" != "custom" ]; then
+            echo "⚠️  cloudRegion '$region' is not a known region or city; set geoLocation.latitude/longitude for the cluster's location" >&2
+        fi
+        echo "Custom|$(echo "$match" | cut -d'|' -f2-3)"
+    fi
+}
+
+# Fill the Cluster manifest's location and monitoring from its cluster_registration entry, the way the UI would:
+# geoLocation.cloudProvider (mapped to a UI cloud type), cloudRegion (resolved as above), latitude/longitude (given,
+# or the region's coordinates) and monitoring.grafanaDashboardBaseURL. Unset values are left out.
+set_optional_cluster_properties() {
+    local cluster_name="$1" manifest="$2"
+    local reg=".cluster_registration[] | select(.cluster_name == \"${cluster_name}\")"
+    local provider region latitude longitude grafana r_region r_lat r_long
+    provider=$(normalize_cloud_provider "$(yq e "${reg} | .geoLocation.cloudProvider // \"\"" "$EGS_INPUT_YAML" | head -n1)")
+    region=$(yq e "${reg} | .geoLocation.cloudRegion // \"\"" "$EGS_INPUT_YAML" | head -n1)
+    latitude=$(yq e "${reg} | .geoLocation.latitude // \"\"" "$EGS_INPUT_YAML" | head -n1)
+    longitude=$(yq e "${reg} | .geoLocation.longitude // \"\"" "$EGS_INPUT_YAML" | head -n1)
+    grafana=$(yq e "${reg} | .monitoring.grafanaDashboardBaseURL // \"\"" "$EGS_INPUT_YAML" | head -n1)
+    [ "$latitude" = "null" ] && latitude=""
+    [ "$longitude" = "null" ] && longitude=""
+
+    if [ -n "$latitude" ] && [ -n "$longitude" ]; then
+        # Location given explicitly: an unknown region name is fine, so no warning.
+        IFS='|' read -r r_region r_lat r_long < <(resolve_cloud_region "$provider" "$region" 2>/dev/null)
+    else
+        IFS='|' read -r r_region r_lat r_long < <(resolve_cloud_region "$provider" "$region")
+    fi
+    if [ -z "$latitude" ] || [ -z "$longitude" ]; then
+        latitude="$r_lat"
+        longitude="$r_long"
+    fi
+
+    V="$provider" yq e -i '.spec.clusterProperty.geoLocation.cloudProvider = strenv(V)' "$manifest"
+    V="$r_region" yq e -i '.spec.clusterProperty.geoLocation.cloudRegion = strenv(V)' "$manifest"
+    if [ -n "$latitude" ] && [ -n "$longitude" ]; then
+        V="$latitude" yq e -i '.spec.clusterProperty.geoLocation.latitude = strenv(V)' "$manifest"
+        V="$longitude" yq e -i '.spec.clusterProperty.geoLocation.longitude = strenv(V)' "$manifest"
+    elif [ "$r_region" = "Custom" ]; then
+        echo "⚠️  Cluster '$cluster_name' ($provider) has no location; set geoLocation.latitude/longitude (or a known region/city in cloudRegion) to show it in the UI" >&2
+    fi
+    if [ -n "$grafana" ] && [ "$grafana" != "null" ]; then
+        V="$grafana" yq e -i '.spec.clusterProperty.monitoring.grafanaDashboardBaseURL = strenv(V)' "$manifest"
+    fi
 }
 
 get_prometheus_external_ip() {
@@ -2455,10 +2689,21 @@ prepare_worker_values_file() {
                     sleep 10 
                 done
 
-                grafana_url="http://${external_ip}/d/Oxed_c6Wz"
+                grafana_base_url="http://${external_ip}"
+                grafana_url="${grafana_base_url}/d/Oxed_c6Wz"
                 echo "Grafana URL: ${grafana_url}"
 
                 yq eval ".kubeslice_worker_egs[$worker_index].inline_values.egs.grafanaDashboardBaseUrl = \"${grafana_url}\" | del(.null)" --inplace "${EGS_INPUT_YAML}"
+
+                # The Cluster CR carries the Grafana *base* URL (the UI's Edit Cluster reads it from there and the
+                # gateway appends /d/Oxed_c6Wz itself). upgrade_cluster_registration re-applies the file afterwards.
+                if [ -n "$reg_index" ] && [ -n "$cluster_name" ] && [ "$cluster_name" != "null" ]; then
+                    yq eval ".cluster_registration[$reg_index].monitoring.grafanaDashboardBaseURL = \"${grafana_base_url}\"" --inplace "${EGS_INPUT_YAML}"
+                    echo "Updated Grafana dashboard base URL for cluster ${cluster_name}: ${grafana_base_url}"
+                    if [ -f "$INSTALLATION_FILES_PATH/${cluster_name}_cluster.yaml" ]; then
+                        set_optional_cluster_properties "$cluster_name" "$INSTALLATION_FILES_PATH/${cluster_name}_cluster.yaml"
+                    fi
+                fi
 
             fi
 
