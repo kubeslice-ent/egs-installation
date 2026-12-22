@@ -1147,8 +1147,8 @@ parse_yaml() {
         TELEMETRY_ENABLED=$(yq e ".cluster_registration[$i].telemetry.enabled" "$yaml_file")
         TELEMETRY_ENDPOINT=$(yq e ".cluster_registration[$i].telemetry.endpoint" "$yaml_file")
         TELEMETRY_PROVIDER=$(yq e ".cluster_registration[$i].telemetry.telemetryProvider" "$yaml_file")
-        GEO_LOCATION_PROVIDER=$(yq e ".cluster_registration[$i].geoLocation.cloudProvider" "$yaml_file")
-        GEO_LOCATION_REGION=$(yq e ".cluster_registration[$i].geoLocation.cloudRegion" "$yaml_file")
+        GEO_LOCATION_PROVIDER=$(normalize_cloud_provider "$(yq e ".cluster_registration[$i].geoLocation.cloudProvider" "$yaml_file")")
+        GEO_LOCATION_REGION=$(yq e ".cluster_registration[$i].geoLocation.cloudRegion // \"\"" "$yaml_file")
         KUBESLICE_CLUSTER_REGISTRATIONS+=("$CLUSTER_NAME|$PROJECT_NAME|$TELEMETRY_ENABLED|$TELEMETRY_ENDPOINT|$TELEMETRY_PROVIDER|$GEO_LOCATION_PROVIDER|$GEO_LOCATION_REGION")
     done
 
@@ -2043,6 +2043,7 @@ spec:
       cloudProvider: "$geo_location_provider"
       cloudRegion: "$geo_location_region"
 EOF
+        set_optional_cluster_properties "$cluster_name" "$INSTALLATION_FILES_PATH/${cluster_name}_cluster.yaml"
 
         kubectl apply -f "$INSTALLATION_FILES_PATH/${cluster_name}_cluster.yaml" --kubeconfig $kubeconfig_path $context_arg -n kubeslice-$project_name
         echo "🔍 Verifying cluster registration for '$cluster_name'..."
@@ -2053,6 +2054,52 @@ EOF
         echo "-----------------------------------------"
     done
     echo "✔️ Cluster registration in controller cluster complete."
+}
+
+# Map cluster_registration[].geoLocation.cloudProvider to a cloud type the EGS UI knows. Edit Cluster only offers
+# AWS, GCP, AZURE, ORACLE, AKAMAI (linode), DATACENTER, EDGE, RANCHER, OPENSHIFT, KIND and OTHER; any other value
+# (e.g. "k3s") shows as a blank, required field there. Known values pass through unchanged.
+normalize_cloud_provider() {
+    local provider="$1"
+    if [ -z "$provider" ] || [ "$provider" = "null" ]; then
+        echo ""
+        return
+    fi
+    case "$(echo "$provider" | tr '[:lower:]' '[:upper:]')" in
+        AWS|GCP|AZURE|ORACLE|AKAMAI|LINODE|DATACENTER|EDGE|RANCHER|OPENSHIFT|KIND|OTHER) echo "$provider" ;;
+        EKS) echo "AWS" ;;
+        GKE) echo "GCP" ;;
+        AKS) echo "AZURE" ;;
+        OCI|OKE) echo "ORACLE" ;;
+        LKE) echo "AKAMAI" ;;
+        RKE|RKE2) echo "RANCHER" ;;
+        OCP) echo "OPENSHIFT" ;;
+        K3S|K8S|KUBEADM|MICROK8S|MINIKUBE|VANILLA|VM|BAREMETAL|BARE-METAL|ONPREM|ON-PREM|ON-PREMISE|ON-PREMISES) echo "DATACENTER" ;;
+        *)
+            echo "⚠️  cloudProvider '$provider' is not a cloud type the EGS UI knows; registering it as OTHER" >&2
+            echo "OTHER"
+            ;;
+    esac
+}
+
+# Copy the optional Cluster properties set on the cluster_registration entry into the Cluster manifest:
+# monitoring.grafanaDashboardBaseURL and geoLocation.latitude/longitude. Unset ones are left out.
+set_optional_cluster_properties() {
+    local cluster_name="$1" manifest="$2"
+    local reg=".cluster_registration[] | select(.cluster_name == \"${cluster_name}\")"
+    local grafana latitude longitude
+    grafana=$(yq e "${reg} | .monitoring.grafanaDashboardBaseURL // \"\"" "$EGS_INPUT_YAML" | head -n1)
+    latitude=$(yq e "${reg} | .geoLocation.latitude // \"\"" "$EGS_INPUT_YAML" | head -n1)
+    longitude=$(yq e "${reg} | .geoLocation.longitude // \"\"" "$EGS_INPUT_YAML" | head -n1)
+    if [ -n "$grafana" ] && [ "$grafana" != "null" ]; then
+        V="$grafana" yq e -i '.spec.clusterProperty.monitoring.grafanaDashboardBaseURL = strenv(V)' "$manifest"
+    fi
+    if [ -n "$latitude" ] && [ "$latitude" != "null" ]; then
+        V="$latitude" yq e -i '.spec.clusterProperty.geoLocation.latitude = strenv(V)' "$manifest"
+    fi
+    if [ -n "$longitude" ] && [ "$longitude" != "null" ]; then
+        V="$longitude" yq e -i '.spec.clusterProperty.geoLocation.longitude = strenv(V)' "$manifest"
+    fi
 }
 
 get_prometheus_external_ip() {
@@ -2454,10 +2501,21 @@ prepare_worker_values_file() {
                     sleep 10 
                 done
 
-                grafana_url="http://${external_ip}/d/Oxed_c6Wz"
+                grafana_base_url="http://${external_ip}"
+                grafana_url="${grafana_base_url}/d/Oxed_c6Wz"
                 echo "Grafana URL: ${grafana_url}"
 
                 yq eval ".kubeslice_worker_egs[$worker_index].inline_values.egs.grafanaDashboardBaseUrl = \"${grafana_url}\" | del(.null)" --inplace "${EGS_INPUT_YAML}"
+
+                # The Cluster CR carries the Grafana *base* URL (the UI's Edit Cluster reads it from there and the
+                # gateway appends /d/Oxed_c6Wz itself). upgrade_cluster_registration re-applies the file afterwards.
+                if [ -n "$reg_index" ] && [ -n "$cluster_name" ] && [ "$cluster_name" != "null" ]; then
+                    yq eval ".cluster_registration[$reg_index].monitoring.grafanaDashboardBaseURL = \"${grafana_base_url}\"" --inplace "${EGS_INPUT_YAML}"
+                    echo "Updated Grafana dashboard base URL for cluster ${cluster_name}: ${grafana_base_url}"
+                    if [ -f "$INSTALLATION_FILES_PATH/${cluster_name}_cluster.yaml" ]; then
+                        set_optional_cluster_properties "$cluster_name" "$INSTALLATION_FILES_PATH/${cluster_name}_cluster.yaml"
+                    fi
+                fi
 
             fi
 
