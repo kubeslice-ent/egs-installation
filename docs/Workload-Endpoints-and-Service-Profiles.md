@@ -54,10 +54,15 @@ helm upgrade --install ingress-nginx ingress-nginx \
   --set controller.ingressClassResource.default=false \
   --set controller.allowSnippetAnnotations=true \
   --set controller.config.annotations-risk-level=Critical \
+  --set-string controller.config.limit-req-status-code=429 \
   --set controller.extraArgs.default-ssl-certificate=nginx-system/nginx-tls \
   --set controller.publishService.enabled=false \
   --set controller.service.type=ClusterIP
 ```
+
+The endpoint Ingresses carry a request rate limit. `limit-req-status-code=429` makes the
+controller answer requests over the limit with 429 Too Many Requests instead of ingress-nginx's
+default, 503 Service Unavailable, which clients and monitoring would read as an outage.
 
 **A. OpenShift** (tested). The controller sits behind the OpenShift router through a passthrough
 wildcard route:
