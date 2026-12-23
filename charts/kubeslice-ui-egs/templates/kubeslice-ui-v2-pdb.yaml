@@ -1,0 +1,13 @@
+{{- if (.Values.kubeslice.uiv2.podDisruptionBudget | default dict).enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kubeslice-ui-v2
+  namespace: kubeslice-controller
+spec:
+  minAvailable: {{ .Values.kubeslice.uiv2.podDisruptionBudget.minAvailable | default 1 }}
+  selector:
+    matchLabels:
+      {{- toYaml .Values.kubeslice.uiv2.labels | nindent 6 }}
+{{- end }}
