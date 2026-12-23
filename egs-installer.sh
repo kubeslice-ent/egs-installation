@@ -3027,7 +3027,8 @@ fi
 if [ "$ENABLE_INSTALL_SANDBOX" = "true" ]; then
     echo "🚀 Preparing AI Sandbox..."
     prepare_sandbox_secret
-    KUBESLICE_UI_INLINE_VALUES=$(echo "$KUBESLICE_UI_INLINE_VALUES" | URL="http://egs-sandbox-manager.$KUBESLICE_CONTROLLER_NAMESPACE.svc:8080" yq e '.kubeslice.apigw.env += [
+    # Setting env replaces the chart's own list, so its default is repeated here.
+    KUBESLICE_UI_INLINE_VALUES=$(echo "$KUBESLICE_UI_INLINE_VALUES" | URL="http://egs-sandbox-manager.$KUBESLICE_CONTROLLER_NAMESPACE.svc:8080" yq e '.kubeslice.apigw.env = (.kubeslice.apigw.env // [{"name": "DCGM_METRIC_JOB_VALUE", "value": "gpu-metrics"}]) + [
         {"name": "SANDBOX_ENABLED", "value": "true"},
         {"name": "SANDBOX_MANAGER_URL", "value": strenv(URL)},
         {"name": "SANDBOX_MANAGER_TOKEN", "valueFrom": {"secretKeyRef": {"name": "egs-sandbox-manager", "key": "SANDBOX_MANAGER_TOKEN"}}}]' -)
