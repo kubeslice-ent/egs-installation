@@ -4,7 +4,7 @@ metadata:
   name: sandboxtemplates.sandbox.egs.aveshasystems.com
 spec:
   group: sandbox.egs.aveshasystems.com
-  scope: Namespaced  # kubeslice-<workspace> on the controller cluster
+  scope: Namespaced  # in the Sandbox Manager namespace, named <workspace>.<template>
   names:
     kind: SandboxTemplate
     listKind: SandboxTemplateList

@@ -10,10 +10,6 @@ kind: ClusterRole
 metadata:
   name: egs-sandbox-manager
 rules:
-  # Templates live in every kubeslice-<workspace> namespace.
-  - apiGroups: [sandbox.egs.aveshasystems.com]
-    resources: [sandboxtemplates]
-    verbs: [get, list, watch, create, update, patch, delete]
   # Workspace CPU/memory quota (--live-limits): KubeSlice SliceResourceQuotaConfig, read only.
   - apiGroups: [controller.kubeslice.io]
     resources: [sliceresourcequotaconfigs]
@@ -39,6 +35,10 @@ rules:
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get, create, update]
+  # Every workspace's templates live in this namespace, named <workspace>.<template>.
+  - apiGroups: [sandbox.egs.aveshasystems.com]
+    resources: [sandboxtemplates]
+    verbs: [get, list, watch, create, update, patch, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

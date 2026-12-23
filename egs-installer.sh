@@ -2894,6 +2894,9 @@ install_sandboxes() {
         if ! "${kw[@]}" get crd sandboxclaims.extensions.agents.x-k8s.io >/dev/null 2>&1; then
             echo "📦 Installing agent-sandbox on $name..."
             "${kw[@]}" apply --server-side -f "$manifest"
+            # The upstream manifest tolerates nothing, so on a cluster with only EGS (tainted) nodes it would never start.
+            "${kw[@]}" -n agent-sandbox-system patch deploy agent-sandbox-controller --type merge -p \
+                "{\"spec\":{\"template\":{\"spec\":{\"tolerations\":$(yq e -o=json -I=0 ".egs_sandbox.workers[$i].inline_values.tolerations // []" "$EGS_INPUT_YAML")}}}}"
             "${kw[@]}" -n agent-sandbox-system rollout status deploy/agent-sandbox-controller --timeout=180s
         fi
 
