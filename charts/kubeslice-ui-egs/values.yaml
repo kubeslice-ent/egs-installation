@@ -59,6 +59,10 @@ kubeTally:
 kubeslice:
   productName: egs
 
+  # The v1 UI (kubeslice-ui-ent-egs) is no longer deployed, so everything under
+  # `ui` is unused EXCEPT `ui.idp`: it is still read by
+  # templates/kubeslice-ui-oidc-secret.yaml, and that secret is mounted into the
+  # api-gw for the OIDC login. The rest is kept so existing values files validate.
   ui:
     image: kubeslice-ui-ent-egs
     tag: 1.18.0
@@ -108,6 +112,23 @@ kubeslice:
     labels:
       app: kubeslice-ui-v2
     annotations: {}
+    # TLS for the 8443 listener. By default the image serves a self-signed
+    # certificate. To use your own, create a Secret with `tls.crt` and `tls.key`
+    # in this namespace and set its name here.
+    tls:
+      existingSecret: ""
+    # Replicas of the UI + proxy pod. More than 1 needs no extra setup (stateless).
+    replicas: 1
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 512Mi
+    # Set enabled: true when replicas > 1 (with 1 replica a PDB would block node drains).
+    podDisruptionBudget:
+      enabled: false
+      minAvailable: 1
     containerSecurityContext: 
       runAsUser: 65536
       runAsGroup: 65536
@@ -157,6 +178,13 @@ kubeslice:
     web:
       image: kubeslice-dashboard-web
       tag: 7.5.1
+  # The proxy now lives inside the kubeslice-ui-v2 image/pod. `image`, `tag` and
+  # `pullPolicy` below are unused. `service`, `ingress`, `labels` and
+  # `annotations` still configure the kubeslice-ui-proxy Service and Ingress,
+  # which now point at the kubeslice-ui-v2 pods (TLS on 8443). If set,
+  # `containerSecurityContext`, `podSecurityContext`, `tolerations` and
+  # `affinity` under uiproxy still apply, to the kubeslice-ui-v2 pod (they
+  # override the uiv2 ones); otherwise the uiv2 values are used.
   uiproxy:
     image: kubeslice-ui-proxy
     tag: 1.12.0
@@ -187,8 +215,11 @@ kubeslice:
       ## Extra labels to add onto the Ingress object
       extraLabels: {}
 
-      ## Annotations to add onto the Ingress object
-      annotations: {}
+      ## Annotations to add onto the Ingress object. The Service behind it speaks
+      ## TLS (443 -> 8443), so nginx must talk HTTPS to the backend; other
+      ## controllers need their own equivalent.
+      annotations:
+        nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
 
       ## (Optional) Override the service port to route to
       # servicePort: 8081
@@ -214,38 +245,8 @@ kubeslice:
         # - hosts:
         #     - ui.kubeslice.com
         #   secretName: uitlssecret
-    
-    containerSecurityContext: 
-      runAsUser: 65536
-      runAsGroup: 65536
-      runAsNonRoot: true
-      seccompProfile:
-        type: RuntimeDefault
-      allowPrivilegeEscalation: false
-      capabilities:
-        drop:
-          - ALL
-      readOnlyRootFilesystem: false
-    podSecurityContext: 
-      runAsUser: 65536               # Non-root user
-      runAsGroup: 65536              # Non-root group
-      runAsNonRoot: true             # Ensure the container does not run as root
-      seccompProfile:
-        type: RuntimeDefault
-    tolerations:
-      - operator: "Exists"
-      - key: "kubeslice.io/egs"
-        operator: "Equal"
-        value: "dedicated-node"
-        effect: "NoSchedule"
-    affinity:
-        nodeAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              preference:
-                matchExpressions:
-                  - key: "node.kubernetes.io/gpu"
-                    operator: "DoesNotExist"
+    # containerSecurityContext, podSecurityContext, tolerations and affinity: unset on
+    # purpose, the kubeslice-ui-v2 values are used. Set them here to override.
 
   apigw:
     image: kubeslice-api-gw-ent-egs

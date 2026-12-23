@@ -24,3 +24,11 @@ Thank you for installing {{ .Chart.Name }}.
 {{- end }}
 
 To learn more about Kubeslice visit: https://docs.avesha.io/documentation/enterprise/
+
+Upgrade note (UI cutover): the v1 UI Deployment and the separate kubeslice-ui-proxy Deployment
+are gone; the kubeslice-ui-v2 pod now also serves the proxy on 8443. The kubeslice-ui-proxy
+Service (and Ingress) keep their names but select the kubeslice-ui-v2 pods. Settings that used to
+apply to the proxy pod only apply to the v2 pod now: uiproxy labels/annotations no longer go on
+a pod, and readOnlyRootFilesystem follows uiv2.containerSecurityContext. Expect a short gap (until
+the first new kubeslice-ui-v2 pod is Ready) on the first upgrade; with ArgoCD prune on, the old
+Deployments are removed in the same sync.
