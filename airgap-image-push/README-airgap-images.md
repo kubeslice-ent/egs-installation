@@ -317,8 +317,6 @@ harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubebuilder-kube-rbac-proxy:0.
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubeslice-api-gw-ent-egs:1.15.4
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubeslice-controller-ent-egs:1.15.4
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubeslice-router-sidecar:1.4.6
-harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubeslice-ui-ent-egs:1.15.4
-harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubeslice-ui-proxy:1.12.0
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubeslice-ui-v2-ent-egs:1.15.4
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubetally-report:1.13.5
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/metrics-server:v0.6.2
@@ -448,7 +446,6 @@ All output files (both consolidated and per-chart) use the same format:
 ```
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/gateway-certs-generator:0.8.0
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubeslice-controller-ent-egs:1.15.4
-harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubeslice-ui-ent-egs:1.15.4
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/worker-operator-ent-egs:1.15.4
 ```
 
@@ -785,8 +782,6 @@ cat ${LATEST_RUN}kubeslice-ui-egs/1.15.4/helm-chart-images.txt
 ```
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/egs-core-apis:1.14.4
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubeslice-api-gw-ent-egs:1.15.4
-harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubeslice-ui-ent-egs:1.15.4
-harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubeslice-ui-proxy:1.12.0
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/kubeslice-ui-v2-ent-egs:1.15.4
 harbor.saas1.smart-scaler.io/avesha/aveshasystems/worker-installer:1.9.0
 ```

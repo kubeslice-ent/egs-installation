@@ -1,3 +1,11 @@
+{{- /* The proxy now runs inside this pod, so values that used to configure the
+     separate kubeslice-ui-proxy Deployment (kubeslice.uiproxy.*) still apply here
+     when set, and fall back to the kubeslice.uiv2.* values otherwise. */ -}}
+{{- $tolerations := .Values.kubeslice.uiproxy.tolerations | default .Values.kubeslice.uiv2.tolerations }}
+{{- $affinity := .Values.kubeslice.uiproxy.affinity | default .Values.kubeslice.uiv2.affinity }}
+{{- $containerSC := .Values.kubeslice.uiproxy.containerSecurityContext | default .Values.kubeslice.uiv2.containerSecurityContext }}
+{{- $podSC := .Values.kubeslice.uiproxy.podSecurityContext | default .Values.kubeslice.uiv2.podSecurityContext }}
+{{- $tlsSecret := (.Values.kubeslice.uiv2.tls | default dict).existingSecret }}
 ---
 apiVersion: v1
 kind: Service
@@ -38,7 +46,7 @@ metadata:
   name: kubeslice-ui-v2
   namespace: kubeslice-controller
 spec:
-  replicas: 1
+  replicas: {{ .Values.kubeslice.uiv2.replicas | default 1 }}
   selector:
     matchLabels:
     {{- if .Values.kubeslice.uiv2.labels }}
@@ -50,33 +58,75 @@ spec:
       {{- if .Values.kubeslice.uiv2.annotations }}
       {{ toYaml .Values.kubeslice.uiv2.annotations | nindent 8 }}
       {{- end }}
-      {{- if .Values.kubeslice.uiv2.labels }}
       labels:
+        # only pods of this version (proxy on 8443) carry it; the kubeslice-ui-proxy
+        # Service selects it, so during an upgrade it never routes to an old v2 pod
+        kubeslice.io/proxy: "true"
+      {{- if .Values.kubeslice.uiv2.labels }}
       {{ toYaml .Values.kubeslice.uiv2.labels | nindent 8 }}
       {{- end }}
     spec:
-      {{- if .Values.kubeslice.uiv2.tolerations }}
-      tolerations: {{ toYaml .Values.kubeslice.uiv2.tolerations | nindent 8 }}
+      # The UI and the proxy are static/plain httpd and never call the Kubernetes
+      # API, so no ServiceAccount token is mounted (the v1 UI ran as
+      # kubeslice-api-gw and got that account's token for nothing).
+      automountServiceAccountToken: false
+      {{- if $tolerations }}
+      tolerations: {{ toYaml $tolerations | nindent 8 }}
       {{- end }}
-      {{- if .Values.kubeslice.uiv2.affinity }}
+      {{- if $affinity }}
       affinity:
-      {{ toYaml .Values.kubeslice.uiv2.affinity | nindent 8 }}
+      {{ toYaml $affinity | nindent 8 }}
       {{- end }}
       containers:
         - image: {{ include "component.image" (dict "component" .Values.kubeslice.uiv2 "global" .Values.global "context" .) }}
           imagePullPolicy: {{ include "component.imagePullPolicy" (dict "component" .Values.kubeslice.uiv2 "global" .Values.global "context" .) }}
           name: kubeslice-ui-v2
           securityContext:
-          {{- if .Values.kubeslice.uiv2.containerSecurityContext }}
-          {{ toYaml .Values.kubeslice.uiv2.containerSecurityContext | nindent 12 }}
+          {{- if $containerSC }}
+          {{ toYaml $containerSC | nindent 12 }}
           {{- end }}
           ports:
-            - containerPort: 8080
+            - name: http
+              containerPort: 8080
+            - name: https
+              containerPort: 8443
+          readinessProbe:
+            tcpSocket:
+              port: https
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /v2/
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          {{- with .Values.kubeslice.uiv2.resources }}
+          resources:
+          {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if $tlsSecret }}
+          volumeMounts:
+            - name: tls
+              mountPath: /usr/local/apache2/conf/tls
+              readOnly: true
+          {{- end }}
       {{- if include "global.imagePullSecretsWithFallback" . }}
       imagePullSecrets:
 {{ include "global.imagePullSecretsWithFallback" . | indent 8 }}
       {{- end }}
       securityContext:
-      {{- if  .Values.kubeslice.uiv2.podSecurityContext }}
-      {{ toYaml  .Values.kubeslice.uiv2.podSecurityContext | nindent 8 }}
+      {{- if $podSC }}
+      {{ toYaml $podSC | nindent 8 }}
+      {{- end }}
+      {{- if $tlsSecret }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ $tlsSecret }}
+            # optional: if the Secret is not there (yet) the pod still starts and
+            # serves the image's self-signed certificate, instead of staying in
+            # ContainerCreating
+            optional: true
+            defaultMode: 0444
       {{- end }}
