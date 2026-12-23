@@ -2668,7 +2668,27 @@ prepare_worker_values_file() {
         # Print the command that will be executed
         echo "kubectl get secret $secret_name -n kubeslice-$project_name --kubeconfig $controller_kubeconfig_path $controller_context_arg -o yaml"
 
-        worker_secret=$(kubectl get secret $secret_name -n kubeslice-$project_name --kubeconfig $controller_kubeconfig_path $controller_context_arg -o yaml)
+        # The controller creates this secret as soon as the cluster is registered, but fills in
+        # clusterName, namespace and controllerEndpoint a few seconds later (31 s once, on a busy
+        # cluster). Read too early, clusterName is "null", which base64-decodes to garbage, and the
+        # worker chart then fails with "cluster.name is required". Wait until every field is there.
+        local secret_wait_timeout=300
+        local secret_waited=0
+        while :; do
+            worker_secret=$(kubectl get secret $secret_name -n kubeslice-$project_name --kubeconfig $controller_kubeconfig_path $controller_context_arg -o yaml 2>/dev/null)
+            if [ -n "$worker_secret" ] && [ "$(echo "$worker_secret" | yq e '.data.clusterName != null and .data.token != null and .data["ca.crt"] != null and .data.namespace != null and .data.controllerEndpoint != null' -)" = "true" ]; then
+                break
+            fi
+            if [ "$secret_waited" -ge "$secret_wait_timeout" ]; then
+                echo "❌ Error: Secret '$secret_name' in namespace 'kubeslice-$project_name' is missing or incomplete after ${secret_waited}s."
+                echo "   Check that cluster '$worker_name' is registered in project '$project_name' and that the controller is running."
+                kubectl get secret $secret_name -n kubeslice-$project_name --kubeconfig $controller_kubeconfig_path $controller_context_arg -o name
+                exit 1
+            fi
+            echo "⏳ Waiting for the controller to fill in secret '$secret_name' (${secret_waited}s so far)..."
+            sleep 5
+            secret_waited=$((secret_waited + 5))
+        done
 
         # Decode the relevant fields from the controller secret
         ca_crt=$(echo "$worker_secret" | yq e '.data["ca.crt"]')
