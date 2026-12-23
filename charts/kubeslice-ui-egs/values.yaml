@@ -114,7 +114,10 @@ kubeslice:
     annotations: {}
     # TLS for the 8443 listener. By default the image serves a self-signed
     # certificate. To use your own, create a Secret with `tls.crt` and `tls.key`
-    # in this namespace and set its name here.
+    # in this namespace and set its name here. It is mounted as the directory
+    # conf/tls and is optional: a missing Secret means the self-signed pair is
+    # used. Apache reads the files at start, so restart the pods after the
+    # Secret changes (e.g. certificate renewal).
     tls:
       existingSecret: ""
     # Replicas of the UI + proxy pod. More than 1 needs no extra setup (stateless).
