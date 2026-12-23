@@ -17,7 +17,8 @@ egress:
   replicas: 2
   # Official Envoy image through Harbor's Docker Hub cache, pinned by digest.
   envoyImage: harbor.saas1.smart-scaler.io/avesha/envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb
-  # Every API server endpoint, the egress sidecar watches pods through them (kubectl get endpoints kubernetes).
+  # The "kubernetes" Service IP and every API server endpoint behind it (kubectl get svc,endpoints kubernetes).
+  # The egress sidecar watches pods through them, and sandboxes are never let through to them.
   apiServerCIDRs: [10.96.0.1/32]
 # agent-sandbox only allows claim labels from listed domains. Set false if your agent-sandbox
 # install already owns this ConfigMap and add egs.aveshasystems.com there. agent-sandbox reads it

@@ -1,0 +1,117 @@
+# Generated from config/deploy/egress.yaml; keep the two in step.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: egs-sandbox-egress-envoy
+  namespace: egs-sandboxes
+data:
+  # Sandboxes send HTTPS as CONNECT and plain HTTP as absolute URIs to :3128. Envoy asks the
+  # egs-egress sidecar (ext_authz gRPC, 127.0.0.1:9001) per request and fails closed without it.
+  # DNS is IPv4 only (like the network policy below) and uses the system resolver: behind NSM's DNS
+  # proxy in workspace gateways, unanswered IPv6 lookups hang and Envoy's own resolver takes 4-5 s.
+  envoy.yaml: |
+    admin:
+      address: {socket_address: {address: 127.0.0.1, port_value: 9901}}
+    static_resources:
+      listeners:
+      - name: egress
+        address: {socket_address: {address: 0.0.0.0, port_value: 3128}}
+        filter_chains:
+        - filters:
+          - name: envoy.filters.network.http_connection_manager
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+              stat_prefix: egress
+              access_log:
+              - name: envoy.access_loggers.stdout
+                typed_config: {"@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog}
+              route_config:
+                virtual_hosts:
+                - name: all
+                  domains: ["*"]
+                  routes:
+                  - match: {connect_matcher: {}}
+                    route:
+                      cluster: dynamic_forward_proxy
+                      upgrade_configs: [{upgrade_type: CONNECT, connect_config: {}}]
+                      timeout: 0s
+                  - match: {prefix: "/"}
+                    route: {cluster: dynamic_forward_proxy, timeout: 300s}
+              http_filters:
+              - name: envoy.filters.http.ext_authz
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                  transport_api_version: V3
+                  failure_mode_allow: false
+                  grpc_service:
+                    envoy_grpc: {cluster_name: egs_egress_authz}
+                    timeout: 1s
+              - name: envoy.filters.http.dynamic_forward_proxy
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
+                  dns_cache_config:
+                    name: dfp
+                    dns_lookup_family: V4_ONLY
+                    typed_dns_resolver_config:
+                      name: envoy.network.dns_resolver.getaddrinfo
+                      typed_config: {"@type": type.googleapis.com/envoy.extensions.network.dns_resolver.getaddrinfo.v3.GetAddrInfoDnsResolverConfig, num_resolver_threads: 8}
+                  save_upstream_address: true
+              - name: envoy.filters.http.rbac
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
+                  rules:
+                    action: DENY
+                    policies:
+                      # A public name must not resolve to a private or slice address: network policies
+                      # don't cover the slice interface of a workspace gateway.
+                      public-name-private-address:
+                        principals: [{any: true}]
+                        permissions:
+                        - and_rules:
+                            rules:
+                            - not_rule: {header: {name: ":authority", string_match: {safe_regex: {regex: '(?i)[^/]+\.svc\.(cluster|slice)\.local\.?(:[0-9]+)?'}}}}
+                            - or_rules:
+                                rules:
+                                - matcher: {name: upstream_ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher, upstream_ip: {address_prefix: "0.0.0.0", prefix_len: 8}}}
+                                - matcher: {name: upstream_ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher, upstream_ip: {address_prefix: "10.0.0.0", prefix_len: 8}}}
+                                - matcher: {name: upstream_ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher, upstream_ip: {address_prefix: "100.64.0.0", prefix_len: 10}}}
+                                - matcher: {name: upstream_ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher, upstream_ip: {address_prefix: "127.0.0.0", prefix_len: 8}}}
+                                - matcher: {name: upstream_ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher, upstream_ip: {address_prefix: "169.254.0.0", prefix_len: 16}}}
+                                - matcher: {name: upstream_ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher, upstream_ip: {address_prefix: "172.16.0.0", prefix_len: 12}}}
+                                - matcher: {name: upstream_ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher, upstream_ip: {address_prefix: "192.168.0.0", prefix_len: 16}}}
+                                - matcher: {name: upstream_ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher, upstream_ip: {address_prefix: "::", prefix_len: 127}}}
+                                - matcher: {name: upstream_ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher, upstream_ip: {address_prefix: "::ffff:0:0", prefix_len: 96}}}
+                                - matcher: {name: upstream_ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher, upstream_ip: {address_prefix: "fc00::", prefix_len: 7}}}
+                                - matcher: {name: upstream_ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher, upstream_ip: {address_prefix: "fe80::", prefix_len: 10}}}
+                      # Never the Kubernetes API, whatever name it is asked for by.
+                      api-server:
+                        principals: [{any: true}]
+                        permissions:
+                        {{- range .Values.egress.apiServerCIDRs }}
+                        {{- $c := splitList "/" . }}
+                        - matcher: {name: upstream_ip, typed_config: {"@type": type.googleapis.com/envoy.extensions.rbac.matchers.upstream_ip_port.v3.UpstreamIpPortMatcher, upstream_ip: {address_prefix: "{{ index $c 0 }}", prefix_len: {{ index $c 1 }}}}}
+                        {{- end }}
+              - name: envoy.filters.http.router
+                typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router}
+      clusters:
+      - name: dynamic_forward_proxy
+        lb_policy: CLUSTER_PROVIDED
+        cluster_type:
+          name: envoy.clusters.dynamic_forward_proxy
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
+            dns_cache_config:
+              name: dfp
+              dns_lookup_family: V4_ONLY
+              typed_dns_resolver_config:
+                name: envoy.network.dns_resolver.getaddrinfo
+                typed_config: {"@type": type.googleapis.com/envoy.extensions.network.dns_resolver.getaddrinfo.v3.GetAddrInfoDnsResolverConfig, num_resolver_threads: 8}
+      - name: egs_egress_authz
+        type: STATIC
+        typed_extension_protocol_options:
+          envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+            "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+            explicit_http_config: {http2_protocol_options: {}}
+        load_assignment:
+          cluster_name: egs_egress_authz
+          endpoints: [{lb_endpoints: [{endpoint: {address: {socket_address: {address: 127.0.0.1, port_value: 9001}}}}]}]

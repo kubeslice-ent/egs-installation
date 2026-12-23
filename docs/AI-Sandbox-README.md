@@ -15,6 +15,9 @@ On every worker that will run sandboxes:
    issues wildcards only over DNS-01.
 4. **API server reachable from the controller cluster.** If the worker's kubeconfig points at a local
    address (`127.0.0.1`), set `api_server`.
+5. **More inotify instances on every node.** Sandboxes use many, and at the Linux default of 128 the NSM
+   manager crashes with "too many open files". The installer warns about nodes set below 512. On each:
+   `echo 'fs.inotify.max_user_instances = 512' | sudo tee /etc/sysctl.d/99-egs-sandbox-inotify.conf && sudo sysctl --system`
 
 The machine running the installer needs `openssl`, and access to GitHub for the agent-sandbox manifest
 (or point `agent_sandbox_manifest` at a local copy).
@@ -46,10 +49,23 @@ egs_sandbox:
 |---|---|
 | Worker, `agent-sandbox-system` | agent-sandbox (if missing), sandbox router and its ingress |
 | Worker, `egs-sandboxes` | Envoy egress gateway, and the sandboxes themselves |
+| Worker, `egs-sandbox-gateways` | One gateway per workspace whose templates list in-cluster services (created by the manager) |
 | Controller, `kubeslice-controller` | Sandbox Manager (release `egs-sandbox-manager`) |
 
 The API gateway gets the Sandbox Manager's address and token when the installer also installs the UI
 (`enable_install_ui: true`).
+
+## Reaching models and services in a workspace
+
+Sandboxes are not on the workspace's slice. To let one reach a service, add the service's name to the
+template's egress allowlist, with the port unless it is 80 or 443:
+
+- `llm.models.svc.cluster.local:8000`: a service in one of the workspace's namespaces on this cluster
+- `llm.models.svc.slice.local:8000`: a service exported on the workspace's slice (single-network only)
+
+Calls go through a gateway that serves only that workspace, over HTTP(S) and the proxy variables set in
+the sandbox. If namespace isolation is on for the workspace, also allow the namespace
+`egs-sandbox-gateways` in it.
 
 ## Check
 

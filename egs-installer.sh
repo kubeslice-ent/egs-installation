@@ -2855,6 +2855,33 @@ prepare_sandbox_secret() {
         "${kc[@]}" create -f -
 }
 
+# Sandboxes use up root's inotify instances. At the Linux default of 128 the NSM manager then crashes
+# with "too many open files" and pods can no longer join a slice, so warn about nodes set that low.
+warn_low_inotify() {
+    local image="$1" node; shift
+    local k=("$@" -n agent-sandbox-system)
+    "${k[@]}" delete pod -l app=egs-inotify-check --ignore-not-found >/dev/null
+    for node in $("${k[@]}" get nodes -l kubernetes.io/os=linux -o jsonpath='{.items[*].metadata.name}'); do
+        jq -n --arg n "$node" --arg i "$image" '{apiVersion: "v1", kind: "Pod",
+            metadata: {generateName: "egs-inotify-check-", labels: {app: "egs-inotify-check"}},
+            spec: {nodeName: $n, restartPolicy: "Never", tolerations: [{operator: "Exists"}], automountServiceAccountToken: false,
+                containers: [{name: "check", image: $i, command: ["cat", "/proc/sys/fs/inotify/max_user_instances"]}]}}' |
+            "${k[@]}" create -f - >/dev/null
+    done
+    "${k[@]}" wait pod -l app=egs-inotify-check --for=jsonpath='{.status.phase}'=Succeeded --timeout=90s >/dev/null 2>&1 || true
+    "${k[@]}" get pod -l app=egs-inotify-check -o json | jq -r '.items[] | [.metadata.name, .spec.nodeName] | @tsv' |
+        while read -r pod node; do
+            local limit
+            limit=$("${k[@]}" logs "$pod" </dev/null 2>/dev/null || true)
+            if ! [[ "$limit" =~ ^[0-9]+$ ]]; then
+                echo "⚠️  Could not read fs.inotify.max_user_instances on node $node. It should be at least 512."
+            elif [ "$limit" -lt 512 ]; then
+                echo "⚠️  Node $node: fs.inotify.max_user_instances is $limit. Set it to at least 512 (see docs/AI-Sandbox-README.md), or NSM may crash."
+            fi
+        done
+    "${k[@]}" delete pod -l app=egs-inotify-check --wait=false >/dev/null
+}
+
 # AI Sandbox, step 2 (after the workers are registered): the worker chart on every cluster in
 # egs_sandbox.workers, then the Sandbox Manager on the controller with access to each of them.
 install_sandboxes() {
@@ -2900,10 +2927,12 @@ install_sandboxes() {
             "${kw[@]}" -n agent-sandbox-system rollout status deploy/agent-sandbox-controller --timeout=180s
         fi
 
-        cidrs=$("${kw[@]}" get endpoints kubernetes -o json 2>/dev/null | jq -c '[.subsets[].addresses[].ip | . + (if contains(":") then "/128" else "/32" end)]')
+        # The kubernetes Service IP too: the egress gateway refuses these addresses to sandboxes.
+        cidrs=$("${kw[@]}" get svc,endpoints kubernetes -n default -o json 2>/dev/null | jq -c '[.items[] | (.spec.clusterIPs[]?, .subsets[]?.addresses[].ip) | . + (if contains(":") then "/128" else "/32" end)]')
         values=$(yq e ".egs_sandbox.workers[$i].inline_values // {}" "$EGS_INPUT_YAML" |
             DOMAIN="$domain" CIDRS="$cidrs" yq e '{"router": {"ingress": {"host": strenv(DOMAIN)}}, "egress": {"apiServerCIDRs": env(CIDRS)}} * .' -)
         install_or_upgrade_helm_chart "false" "egs-sandbox-worker" "egs-sandbox-worker" "agent-sandbox-system" "false" "$kubeconfig_path" "$kubecontext" "" "" "" "" "$values" "" "" "" "" "$helm_flags" "$USE_LOCAL_CHARTS" "$LOCAL_CHARTS_PATH" "" "false" "0" "true"
+        warn_low_inotify "$("${kw[@]}" -n egs-sandboxes get deploy egs-sandbox-egress -o jsonpath='{.spec.template.spec.containers[?(@.name=="envoy")].image}')" "${kw[@]}"
         # It reads the label allowlist that the chart installs only when it starts.
         "${kw[@]}" -n agent-sandbox-system rollout restart deploy/agent-sandbox-controller
 
