@@ -64,8 +64,9 @@ template's egress allowlist, with the port unless it is 80 or 443:
 - `llm.models.svc.slice.local:8000`: a service exported on the workspace's slice (single-network only)
 
 Calls go through a gateway that serves only that workspace, over HTTP(S) and the proxy variables set in
-the sandbox. If namespace isolation is on for the workspace, also allow the namespace
-`egs-sandbox-gateways` in it.
+the sandbox. If namespace isolation is on for the workspace, `svc.cluster.local` names return 503 until
+you add `egs-sandbox-gateways` to the workspace's allowed namespaces. `svc.slice.local` names work
+either way, because isolation does not cover the slice network.
 
 ## Check
 
