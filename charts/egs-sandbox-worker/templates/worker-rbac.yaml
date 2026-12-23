@@ -1,0 +1,88 @@
+# Generated from config/deploy/worker-rbac.yaml; keep the two in step.
+# On each worker cluster: the identity in the manager's kubeconfig for that worker needs this in
+# the sandbox namespace (config: clusters[].namespace, default egs-sandboxes).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: egs-sandboxes
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: egs-sandbox-manager
+  namespace: egs-sandboxes
+rules:
+  - apiGroups: [extensions.agents.x-k8s.io]
+    resources: [sandboxtemplates, sandboxwarmpools, sandboxclaims]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [agents.x-k8s.io]
+    resources: [sandboxes]
+    verbs: [get, list, watch, patch]
+  # envd /init handover after a claim goes through the API server's pod proxy.
+  - apiGroups: [""]
+    resources: [pods/proxy]
+    verbs: [create, get]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: egs-sandbox-manager
+  namespace: egs-sandboxes
+---
+# Long-lived token for the manager's kubeconfig (Kubernetes fills in token and ca.crt).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: egs-sandbox-manager-token
+  namespace: egs-sandboxes
+  annotations: {kubernetes.io/service-account.name: egs-sandbox-manager}
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: egs-sandbox-manager
+  namespace: egs-sandboxes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: egs-sandbox-manager
+subjects:
+  - kind: ServiceAccount
+    name: egs-sandbox-manager
+    namespace: egs-sandboxes
+---
+# Cluster capacity for placement (manager --live-limits): node allocatable, read only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: egs-sandbox-manager-nodes
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: egs-sandbox-manager-nodes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: egs-sandbox-manager-nodes
+subjects:
+  - kind: ServiceAccount
+    name: egs-sandbox-manager
+    namespace: egs-sandboxes
+---
+{{- if .Values.manageAgentSandboxConfig }}
+# agent-sandbox only lets a SandboxClaim add pod labels from allowlisted domains (read once at
+# controller start: restart agent-sandbox-controller after changing this).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-sandbox-config
+  namespace: agent-sandbox-system
+data:
+  allowed-label-domains: egs.aveshasystems.com
+{{- end }}

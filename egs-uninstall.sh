@@ -2599,6 +2599,16 @@ else
     echo "⏩ Custom apps are disabled or not defined. Skipping manifest application."  >&2 
 fi
 
+# AI Sandbox: the manager first, so it stops creating sandboxes, then the worker pieces (the chart owns
+# the egs-sandboxes namespace, so every sandbox goes with it). agent-sandbox itself is left in place.
+if [ "$(yq e '.enable_install_sandbox // false' "$EGS_INPUT_YAML")" = "true" ]; then
+    continue_on_error uninstall_helm_chart_and_cleanup "false" "egs-sandbox-manager" "$KUBESLICE_CONTROLLER_NAMESPACE" "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT" "false" "0" "true"
+    while read -r sandbox_worker; do
+        worker=$(NAME="$sandbox_worker" yq e '.kubeslice_worker_egs[] | select(.name == strenv(NAME))' "$EGS_INPUT_YAML")
+        continue_on_error uninstall_helm_chart_and_cleanup "false" "egs-sandbox-worker" "agent-sandbox-system" "$(echo "$worker" | yq e '.use_global_kubeconfig' -)" "$(echo "$worker" | yq e '.kubeconfig' -)" "$(echo "$worker" | yq e '.kubecontext' -)" "false" "0" "true"
+    done < <(yq e '.egs_sandbox.workers[].name' "$EGS_INPUT_YAML")
+fi
+
 # Process additional applications if any are defined and installation is enabled
 if [ "$ENABLE_INSTALL_ADDITIONAL_APPS" = "true" ]  && [ "$SKIP_ADDITIONAL_APPS" != "true" ] && [ "${#ADDITIONAL_APPS[@]}" -gt 0 ]; then
     echo "🚀 Starting installation of additional applications..."

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: egs-sandbox-worker
+description: EGS AI Sandbox pieces on a worker cluster - sandbox router (E2B-style <port>-<id>.<domain> URLs), hostname egress proxy, the manager's access, and agent-sandbox settings. Needs agent-sandbox v1.0.15+ and a gVisor or Kata RuntimeClass.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

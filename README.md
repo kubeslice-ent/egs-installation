@@ -35,6 +35,7 @@
 | **📋 Prerequisites** | [Worker Prerequisites](docs/EGS-Worker-Prerequisites.md) | Worker cluster requirements |
 | **🗂️ Setup** | [Namespace Creation](docs/Namespace-Creation-README.md) | Pre-create namespaces script |
 | **✅ Validation** | [Preflight Check](docs/EGS-Preflight-Check-README.md) | Pre-installation validation |
+| **🧪 AI Sandbox** | [AI Sandbox](docs/AI-Sandbox-README.md) | Optional sandboxes for AI agents |
 | **🔧 Operations** | [Slice & Admin Token](docs/Slice-Admin-Token-README.md) | Token retrieval guide |
 | **💰 Operations** | [Custom Pricing](docs/Custom-Pricing-README.md) | Custom pricing configuration |
 | **🔐 Security** | [Prometheus TLS Authentication](docs/Prometheus-TLS-Authentication.md) | TLS setup for Prometheus |

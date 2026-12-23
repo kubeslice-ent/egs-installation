@@ -658,6 +658,10 @@ This section provides detailed explanations of all configuration fields availabl
 | `skip_on_verify_fail`       | Skip further steps or exit if the worker verification fails.                                            | `false`                                                                                                     |
 | `enable_troubleshoot`       | Enable troubleshooting mode for additional logs and checks.                                              | `false`                                                                                                     |
 
+### AI Sandbox Configuration (`egs_sandbox`)
+
+Off by default (`enable_install_sandbox`). See [AI Sandbox](AI-Sandbox-README.md).
+
 ### Additional Applications Configuration (`additional_apps`)
 
 | **Subfield**                | **Description**                                                                                         | **Default/Example**                                                             |

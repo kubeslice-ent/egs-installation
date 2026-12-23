@@ -1,0 +1,49 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: sandboxtemplates.sandbox.egs.aveshasystems.com
+spec:
+  group: sandbox.egs.aveshasystems.com
+  scope: Namespaced  # kubeslice-<workspace> on the controller cluster
+  names:
+    kind: SandboxTemplate
+    listKind: SandboxTemplateList
+    plural: sandboxtemplates
+    singular: sandboxtemplate
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - {name: Image, type: string, jsonPath: .spec.image}
+        - {name: Runtime, type: string, jsonPath: .spec.runtime}
+        - {name: GPUs, type: integer, jsonPath: .spec.gpus}
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [image, runtime, cpu, memoryGiB]
+              properties:
+                image: {type: string}
+                runtime: {type: string, enum: [gvisor, kata-clh, gvisor-nvproxy, kata-qemu-nvidia-gpu, runc]}
+                cpu: {type: number, minimum: 0}
+                memoryGiB: {type: number, minimum: 0}
+                gpus: {type: integer, minimum: 0}
+                gpuModel: {type: string}
+                ttlSeconds: {type: integer, minimum: 1}
+                maxTtlSeconds: {type: integer, minimum: 1}
+                egress: {type: array, items: {type: string}}
+                poolMin: {type: integer, minimum: 0}
+                poolMax: {type: integer, minimum: 0}
+                pools:
+                  description: Per-cluster overrides of poolMin/poolMax.
+                  type: array
+                  items:
+                    type: object
+                    required: [cluster, min, max]
+                    properties:
+                      cluster: {type: string}
+                      min: {type: integer, minimum: 0}
+                      max: {type: integer, minimum: 0}

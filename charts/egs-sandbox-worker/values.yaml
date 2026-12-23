@@ -1,0 +1,27 @@
+# Harbor caches Docker Hub (no anonymous pull limits). Pin the digest: "dev" moves on rebuild. linux/amd64 only.
+image:
+  repository: harbor.saas1.smart-scaler.io/avesha/aveshadev/egs-sandbox-manager   # one image holds /manager, /router and /egress
+  tag: dev
+  digest: sha256:13dda2753781f533087a594f6e616cf79ab47e84d7c1a85e626a5a45f28f19e2
+  pullPolicy: IfNotPresent
+router:
+  replicas: 2
+  ingress:
+    enabled: true
+    className: nginx
+    # Wildcard DNS (*.<host>) must point at the ingress; the same value goes in the controller
+    # chart's clusters[].sandboxDomain.
+    host: sandbox.example.com
+    tlsSecret: wildcard-sandbox-tls   # wildcard certificate for *.<host>, created beforehand
+egress:
+  replicas: 2
+  # Official Envoy image through Harbor's Docker Hub cache, pinned by digest.
+  envoyImage: harbor.saas1.smart-scaler.io/avesha/envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb
+  # Every API server endpoint, the egress sidecar watches pods through them (kubectl get endpoints kubernetes).
+  apiServerCIDRs: [10.96.0.1/32]
+# agent-sandbox only allows claim labels from listed domains. Set false if your agent-sandbox
+# install already owns this ConfigMap and add egs.aveshasystems.com there. agent-sandbox reads it
+# at start: restart agent-sandbox-controller after the first install.
+manageAgentSandboxConfig: true
+tolerations: []
+nodeSelector: {}

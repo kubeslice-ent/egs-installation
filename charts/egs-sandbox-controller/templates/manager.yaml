@@ -1,0 +1,145 @@
+# Generated from config/deploy/manager.yaml; keep the two in step.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: egs-sandbox-manager
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: egs-sandbox-manager
+rules:
+  # Templates live in every kubeslice-<workspace> namespace.
+  - apiGroups: [sandbox.egs.aveshasystems.com]
+    resources: [sandboxtemplates]
+    verbs: [get, list, watch, create, update, patch, delete]
+  # Workspace CPU/memory quota (--live-limits): KubeSlice SliceResourceQuotaConfig, read only.
+  - apiGroups: [controller.kubeslice.io]
+    resources: [sliceresourcequotaconfigs]
+    verbs: [get, list, watch]
+  # Cluster capacity (--live-limits) when a worker is the controller cluster itself.
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch]
+  # Only used when a worker is the controller cluster itself (kubeconfig empty = in-cluster).
+  - apiGroups: [extensions.agents.x-k8s.io]
+    resources: [sandboxtemplates, sandboxwarmpools, sandboxclaims]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [agents.x-k8s.io]
+    resources: [sandboxes]
+    verbs: [get, list, watch, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: egs-sandbox-manager-leader
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: egs-sandbox-manager-leader
+  namespace: {{ .Release.Namespace }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: egs-sandbox-manager-leader}
+subjects:
+  - {kind: ServiceAccount, name: egs-sandbox-manager, namespace: {{ .Release.Namespace }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: egs-sandbox-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: egs-sandbox-manager
+subjects:
+  - kind: ServiceAccount
+    name: egs-sandbox-manager
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: egs-sandbox-manager
+  namespace: {{ .Release.Namespace }}
+data:
+  config.yaml: |
+{{ toYaml .Values.config | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egs-sandbox-manager
+  namespace: {{ .Release.Namespace }}
+  labels: {app: egs-sandbox-manager}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels: {app: egs-sandbox-manager}
+  template:
+    metadata:
+      labels: {app: egs-sandbox-manager}
+      annotations:
+        checksum/config: {{ toYaml .Values.config | sha256sum }}
+    spec:
+      serviceAccountName: egs-sandbox-manager
+      {{- with .Values.tolerations }}
+      tolerations:
+{{ toYaml . | indent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+{{ toYaml . | indent 8 }}
+      {{- end }}
+      securityContext: {runAsNonRoot: true}
+      containers:
+        - name: manager
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}{{ with .Values.image.digest }}@{{ . }}{{ end }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [--config=/etc/egs-sandbox-manager/config.yaml, --backend=agent-sandbox, --leader-elect]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          envFrom:
+            - secretRef: {name: {{ .Values.existingSecret }}}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:  # standbys are ready too: they forward to the leader
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+          resources:
+{{ toYaml .Values.resources | indent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/egs-sandbox-manager/config.yaml, subPath: config.yaml}
+            - {name: kubeconfigs, mountPath: /etc/egs-sandbox-manager/kubeconfigs, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: egs-sandbox-manager}
+        - name: kubeconfigs
+          secret: {secretName: {{ .Values.kubeconfigSecret }}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: egs-sandbox-manager
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "8080"
+spec:
+  selector: {app: egs-sandbox-manager}
+  ports:
+    - {name: http, port: 8080, targetPort: http}

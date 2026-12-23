@@ -829,6 +829,8 @@ parse_yaml() {
         ENABLE_INSTALL_UI="true"
     fi
 
+    ENABLE_INSTALL_SANDBOX=$(yq e '.enable_install_sandbox // false' "$yaml_file")
+
     ENABLE_INSTALL_WORKER=$(yq e '.enable_install_worker' "$yaml_file")
     if [ -z "$ENABLE_INSTALL_WORKER" ] || [ "$ENABLE_INSTALL_WORKER" = "null" ]; then
         ENABLE_INSTALL_WORKER="true"
@@ -2828,6 +2830,104 @@ merge_inline_values() {
     echo "$combined_values_file"
 }
 
+# AI Sandbox, step 1 (before the UI, whose gateway reads this Secret): tokens and metering database.
+# Existing tokens are kept, so running the installer again never cuts off live sandboxes.
+prepare_sandbox_secret() {
+    local ns="$KUBESLICE_CONTROLLER_NAMESPACE" db_secret db_url="" kubeconfig_path kubecontext
+    read -r kubeconfig_path kubecontext < <(kubeaccess_precheck "AI Sandbox" "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT")
+    local kc=(kubectl --kubeconfig "$kubeconfig_path" --context "$kubecontext" -n "$ns")
+
+    if "${kc[@]}" get secret egs-sandbox-manager >/dev/null 2>&1; then
+        echo "✔️ Secret 'egs-sandbox-manager' already exists, keeping it."
+        return
+    fi
+    db_secret=$(yq e '.kubeslice_controller_egs.inline_values.global.kubeTally.postgresSecretName // "kubetally-db-credentials"' "$EGS_INPUT_YAML")
+    if "${kc[@]}" get secret "$db_secret" >/dev/null 2>&1; then
+        db_url=$("${kc[@]}" get secret "$db_secret" -o json | jq -r '.data | map_values(@base64d)
+            | "postgres://\(.postgresUser | @uri):\(.postgresPassword | @uri)@\(.postgresAddr):\(.postgresPort)/\(.postgresDB | @uri)?sslmode=\(.postgresSslmode // "disable")"')
+    else
+        echo "⚠️  Secret '$db_secret' not found: sandbox usage is kept in memory and lost on restart."
+    fi
+    # Fed through stdin so no secret shows up in the process list or in the installer log.
+    jq -n --arg db "$db_url" --arg a "$(openssl rand -hex 32)" --arg b "$(openssl rand -hex 32)" '{apiVersion: "v1", kind: "Secret",
+        metadata: {name: "egs-sandbox-manager"},
+        stringData: ({SANDBOX_MANAGER_TOKEN: $a, SANDBOX_TOKEN_SECRET: $b} + (if $db == "" then {} else {DATABASE_URL: $db} end))}' |
+        "${kc[@]}" create -f -
+}
+
+# AI Sandbox, step 2 (after the workers are registered): the worker chart on every cluster in
+# egs_sandbox.workers, then the Sandbox Manager on the controller with access to each of them.
+install_sandboxes() {
+    local run_dir ns="$KUBESLICE_CONTROLLER_NAMESPACE" ctl_kubeconfig ctl_context manifest helm_flags count i
+    run_dir=$(create_unique_run_dir "egs-sandbox")
+    mkdir -m 700 "$run_dir/kubeconfigs"
+    manifest=$(yq e '.egs_sandbox.agent_sandbox_manifest' "$EGS_INPUT_YAML")
+    helm_flags=$(yq e '.egs_sandbox.helm_flags // "--wait --timeout 5m"' "$EGS_INPUT_YAML")
+    count=$(yq e '.egs_sandbox.workers | length' "$EGS_INPUT_YAML")
+    if [ "$count" -eq 0 ]; then
+        echo "❌ Error: enable_install_sandbox is true but egs_sandbox.workers is empty."
+        exit 1
+    fi
+    echo '[]' >"$run_dir/clusters.json"
+
+    for ((i = 0; i < count; i++)); do
+        local name domain api_server worker kubeconfig_path kubecontext cidrs values
+        name=$(yq e ".egs_sandbox.workers[$i].name" "$EGS_INPUT_YAML")
+        domain=$(yq e ".egs_sandbox.workers[$i].sandbox_domain // \"\"" "$EGS_INPUT_YAML")
+        api_server=$(yq e ".egs_sandbox.workers[$i].api_server // \"\"" "$EGS_INPUT_YAML")
+        worker=$(NAME="$name" yq e '.kubeslice_worker_egs[] | select(.name == strenv(NAME))' "$EGS_INPUT_YAML")
+        if [ -z "$worker" ] || [ -z "$domain" ]; then
+            echo "❌ Error: egs_sandbox worker '$name' needs a sandbox_domain and an entry with the same name in kubeslice_worker_egs."
+            exit 1
+        fi
+        read -r kubeconfig_path kubecontext < <(kubeaccess_precheck "AI Sandbox on $name" \
+            "$(echo "$worker" | yq e '.use_global_kubeconfig' -)" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
+            "$(echo "$worker" | yq e '.kubeconfig' -)" "$(echo "$worker" | yq e '.kubecontext' -)")
+        local kw=(kubectl --kubeconfig "$kubeconfig_path" --context "$kubecontext")
+
+        api_server=${api_server:-$(get_api_server_url "$kubeconfig_path" "$kubecontext")}
+        if [[ "$api_server" =~ ^https://(127\.|localhost|0\.0\.0\.0|\[::1\]) ]]; then
+            echo "❌ Error: the controller cannot reach worker '$name' at $api_server. Set egs_sandbox.workers[$i].api_server."
+            exit 1
+        fi
+
+        if ! "${kw[@]}" get crd sandboxclaims.extensions.agents.x-k8s.io >/dev/null 2>&1; then
+            echo "📦 Installing agent-sandbox on $name..."
+            "${kw[@]}" apply --server-side -f "$manifest"
+            "${kw[@]}" -n agent-sandbox-system rollout status deploy/agent-sandbox-controller --timeout=180s
+        fi
+
+        cidrs=$("${kw[@]}" get endpoints kubernetes -o json 2>/dev/null | jq -c '[.subsets[].addresses[].ip | . + (if contains(":") then "/128" else "/32" end)]')
+        values=$(yq e ".egs_sandbox.workers[$i].inline_values // {}" "$EGS_INPUT_YAML" |
+            DOMAIN="$domain" CIDRS="$cidrs" yq e '{"router": {"ingress": {"host": strenv(DOMAIN)}}, "egress": {"apiServerCIDRs": env(CIDRS)}} * .' -)
+        install_or_upgrade_helm_chart "false" "egs-sandbox-worker" "egs-sandbox-worker" "agent-sandbox-system" "false" "$kubeconfig_path" "$kubecontext" "" "" "" "" "$values" "" "" "" "" "$helm_flags" "$USE_LOCAL_CHARTS" "$LOCAL_CHARTS_PATH" "" "false" "0" "true"
+        # It reads the label allowlist that the chart installs only when it starts.
+        "${kw[@]}" -n agent-sandbox-system rollout restart deploy/agent-sandbox-controller
+
+        # The manager's access to this worker: the chart's service account, limited to the sandbox namespace.
+        "${kw[@]}" -n egs-sandboxes wait secret/egs-sandbox-manager-token --for=jsonpath='{.data.token}' --timeout=60s
+        "${kw[@]}" -n egs-sandboxes get secret egs-sandbox-manager-token -o json | jq --arg s "$api_server" '{apiVersion: "v1", kind: "Config",
+            clusters: [{name: "worker", cluster: {server: $s, "certificate-authority-data": .data["ca.crt"]}}],
+            users: [{name: "manager", user: {token: (.data.token | @base64d)}}],
+            contexts: [{name: "worker", context: {cluster: "worker", user: "manager"}}], "current-context": "worker"}' >"$run_dir/kubeconfigs/$name"
+
+        jq --arg n "$name" --arg d "$domain" --argjson gpu "$(yq e ".egs_sandbox.workers[$i].is_gpu // false" "$EGS_INPUT_YAML")" \
+            --argjson t "$(yq e -o=json -I=0 ".egs_sandbox.workers[$i].tolerations // []" "$EGS_INPUT_YAML")" \
+            '. + [{name: $n, namespace: "egs-sandboxes", kubeconfig: "/etc/egs-sandbox-manager/kubeconfigs/\($n)", isGPU: $gpu, sandboxDomain: $d, tolerations: $t}]' \
+            "$run_dir/clusters.json" >"$run_dir/clusters.tmp" && mv "$run_dir/clusters.tmp" "$run_dir/clusters.json"
+    done
+
+    read -r ctl_kubeconfig ctl_context < <(kubeaccess_precheck "AI Sandbox Manager" "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT")
+    local kc=(kubectl --kubeconfig "$ctl_kubeconfig" --context "$ctl_context" -n "$ns")
+    "${kc[@]}" create secret generic egs-sandbox-manager-kubeconfigs --from-file="$run_dir/kubeconfigs" --dry-run=client -o yaml | "${kc[@]}" apply -f -
+    rm -rf "$run_dir/kubeconfigs"
+
+    local manager_values
+    manager_values=$(yq e '.egs_sandbox.manager.inline_values // {}' "$EGS_INPUT_YAML" | CLUSTERS="$(cat "$run_dir/clusters.json")" yq e '. * {"config": {"clusters": env(CLUSTERS)}}' -)
+    # The release name must not contain "controller": the chart function would then add controller-only values.
+    install_or_upgrade_helm_chart "false" "egs-sandbox-manager" "egs-sandbox-controller" "$ns" "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT" "" "" "" "" "$manager_values" "" "" "" "" "$helm_flags" "$USE_LOCAL_CHARTS" "$LOCAL_CHARTS_PATH" "" "false" "0" "true"
+}
+
 # Initialize skip flags with default values
 SKIP_PRECHECKS="false"
 SKIP_CONTROLLER_INSTALL="false"
@@ -2923,6 +3023,16 @@ if [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$SKIP_CONTROLLER_INSTALL" != 
     install_or_upgrade_helm_chart "$KUBESLICE_CONTROLLER_SKIP_INSTALLATION" "$KUBESLICE_CONTROLLER_RELEASE_NAME" "$KUBESLICE_CONTROLLER_CHART_NAME" "$KUBESLICE_CONTROLLER_NAMESPACE" "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT" "$KUBESLICE_CONTROLLER_REPO_URL" "$KUBESLICE_CONTROLLER_USERNAME" "$KUBESLICE_CONTROLLER_PASSWORD" "$KUBESLICE_CONTROLLER_VALUES_FILE" "$KUBESLICE_CONTROLLER_INLINE_VALUES" "$KUBESLICE_CONTROLLER_IMAGE_PULL_SECRET_REPO" "$KUBESLICE_CONTROLLER_IMAGE_PULL_SECRET_USERNAME" "$KUBESLICE_CONTROLLER_IMAGE_PULL_SECRET_PASSWORD" "$KUBESLICE_CONTROLLER_IMAGE_PULL_SECRET_EMAIL" "$KUBESLICE_CONTROLLER_HELM_FLAGS" "$USE_LOCAL_CHARTS" "$LOCAL_CHARTS_PATH" "$KUBESLICE_CONTROLLER_VERSION" "$KUBESLICE_CONTROLLER_VERIFY_INSTALL" "$KUBESLICE_CONTROLLER_VERIFY_INSTALL_TIMEOUT" "$KUBESLICE_CONTROLLER_SKIP_ON_VERIFY_FAIL"
 fi
 
+# AI Sandbox: the UI's gateway needs the Secret and these settings when it starts
+if [ "$ENABLE_INSTALL_SANDBOX" = "true" ]; then
+    echo "🚀 Preparing AI Sandbox..."
+    prepare_sandbox_secret
+    KUBESLICE_UI_INLINE_VALUES=$(echo "$KUBESLICE_UI_INLINE_VALUES" | URL="http://egs-sandbox-manager.$KUBESLICE_CONTROLLER_NAMESPACE.svc:8080" yq e '.kubeslice.apigw.env += [
+        {"name": "SANDBOX_ENABLED", "value": "true"},
+        {"name": "SANDBOX_MANAGER_URL", "value": strenv(URL)},
+        {"name": "SANDBOX_MANAGER_TOKEN", "valueFrom": {"secretKeyRef": {"name": "egs-sandbox-manager", "key": "SANDBOX_MANAGER_TOKEN"}}}]' -)
+fi
+
 # Process kubeslice-ui installation if enabled
 if [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$SKIP_UI_INSTALL" != "true" ]; then
     echo "🚀 Installing or upgrading Kubeslice UI..."
@@ -2996,6 +3106,12 @@ if [ "$ENABLE_INSTALL_WORKER" = "true" ] && [ "$SKIP_WORKER_INSTALL" != "true" ]
         # Now call the install_or_upgrade_helm_chart function in a similar fashion to the controller
         install_or_upgrade_helm_chart "$skip_installation" "$release_name" "$chart_name" "$namespace" "$use_global_kubeconfig" "$kubeconfig" "$kubecontext" "$repo_url" "$username" "$password" "$combined_values_file" "" "$image_pull_secret_repo" "$image_pull_secret_username" "$image_pull_secret_password" "$image_pull_secret_email" "$helm_flags" "$specific_use_local_charts" "$LOCAL_CHARTS_PATH" "$version" "$verify_install" "$verify_install_timeout" "$skip_on_verify_fail"
     done
+fi
+
+# AI Sandbox: last, because the manager reads workspace quotas and cluster capacity from EGS at startup
+if [ "$ENABLE_INSTALL_SANDBOX" = "true" ]; then
+    echo "🚀 Installing AI Sandbox..."
+    install_sandboxes
 fi
 
 trap display_summary EXIT
