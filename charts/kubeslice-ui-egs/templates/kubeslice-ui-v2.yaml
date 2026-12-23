@@ -108,12 +108,7 @@ spec:
           {{- if $tlsSecret }}
           volumeMounts:
             - name: tls
-              mountPath: /usr/local/apache2/conf/server.crt
-              subPath: tls.crt
-              readOnly: true
-            - name: tls
-              mountPath: /usr/local/apache2/conf/server.key
-              subPath: tls.key
+              mountPath: /usr/local/apache2/conf/tls
               readOnly: true
           {{- end }}
       {{- if include "global.imagePullSecretsWithFallback" . }}
@@ -129,5 +124,9 @@ spec:
         - name: tls
           secret:
             secretName: {{ $tlsSecret }}
+            # optional: if the Secret is not there (yet) the pod still starts and
+            # serves the image's self-signed certificate, instead of staying in
+            # ContainerCreating
+            optional: true
             defaultMode: 0444
       {{- end }}
