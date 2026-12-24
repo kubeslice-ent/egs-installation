@@ -1622,6 +1622,20 @@ The registration process validates:
 
 Fatal validations display a clear error message and exit early (with temporary-file cleanup). Worker-connectivity is intentionally non-fatal so registration can complete before the worker is reachable.
 
+### Remove a Worker Cluster
+
+This removes one worker and leaves the controller, the UI and the other workers running.
+
+1. In the EGS UI, take the worker out of every workspace. EGS refuses to unregister a cluster that a workspace still uses.
+2. Open the `egs-installer-config.yaml` that added the worker. The controller, the UI and all other workers must have `skip_installation: true`. The installer sets this when it adds a worker to an existing controller.
+3. Run the uninstaller with these two flags:
+
+```bash
+./egs-uninstall.sh --input-yaml egs-installer-config.yaml --skip-delete-slices --skip-project-deletion
+```
+
+> ⚠️ Without the two flags, the uninstaller also deletes every workspace and the project on the controller cluster.
+
 ---
 
 ## 🔐 License File
