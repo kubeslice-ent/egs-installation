@@ -2611,8 +2611,8 @@ config_lock_keys() {
 # answer: kubectl_retry treats a connection error as transient and tries again for a long time.
 # The clusters: the global one (the stale pod pruning always uses it), the controller cluster for the
 # controller steps, and the clusters of the UI and of each entry in the worker, additional app and
-# manifest lists that this run removes (an entry with skip_installation: true included, because the
-# uninstall still contacts its cluster).
+# manifest lists that this run removes. Components with skip_installation: true are left out: the
+# uninstall leaves them alone, so their clusters need not answer.
 #
 # Whether clusters answer: one request each (GET /version, which needs no API discovery) that gives up
 # after EGS_CONNECT_TIMEOUT. clusters_probe asks the clusters given (as kubeconfig EGS_FS context) all at
@@ -2656,7 +2656,7 @@ clusters_probe() {
 }
 
 uninstall_check_clusters() {
-    local yaml_file=$1 section name use_global kubeconfig kubecontext component key index message
+    local yaml_file=$1 section name use_global kubeconfig kubecontext skip component key index message
     local -a components=() sections=() order=() failures=()
     local -A used_for=() entries_seen=()
 
@@ -2664,10 +2664,12 @@ uninstall_check_clusters() {
     if [ "$SKIP_DELETE_SLICES" != "true" ] ||
         { [ "$ENABLE_CLUSTER_REGISTRATION" = "true" ] && [ "$SKIP_CLUSTER_UNREGISTRATION" != "true" ]; } ||
         { [ "$ENABLE_PROJECT_CREATION" = "true" ] && [ "$SKIP_PROJECT_DELETION" != "true" ]; } ||
-        { [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$SKIP_CONTROLLER_UNINSTALL" != "true" ]; }; then
+        { [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$SKIP_CONTROLLER_UNINSTALL" != "true" ] &&
+            [ "$KUBESLICE_CONTROLLER_SKIP_INSTALLATION" != "true" ]; }; then
         components+=("controller$EGS_FS$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG$EGS_FS$KUBESLICE_CONTROLLER_KUBECONFIG$EGS_FS$KUBESLICE_CONTROLLER_KUBECONTEXT")
     fi
-    if [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$SKIP_UI_UNINSTALL" != "true" ]; then
+    if [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$SKIP_UI_UNINSTALL" != "true" ] &&
+        [ "$KUBESLICE_UI_SKIP_INSTALLATION" != "true" ]; then
         components+=("UI$EGS_FS$KUBESLICE_UI_USE_GLOBAL_KUBECONFIG$EGS_FS$KUBESLICE_UI_KUBECONFIG$EGS_FS$KUBESLICE_UI_KUBECONTEXT")
     fi
     if [ "$ENABLE_INSTALL_WORKER" = "true" ] && [ "$SKIP_WORKER_UNINSTALL" != "true" ]; then
@@ -2680,10 +2682,12 @@ uninstall_check_clusters() {
         sections+=(manifests)
     fi
     if [ "${#sections[@]}" -gt 0 ]; then
-        while IFS=$EGS_FS read -r section name use_global kubeconfig kubecontext _; do
+        while IFS=$EGS_FS read -r section name use_global kubeconfig kubecontext skip; do
             index=${entries_seen[$section]:-0}
             entries_seen[$section]=$((index + 1))
-            components+=("${name:-${section}[$index]}$EGS_FS$use_global$EGS_FS$kubeconfig$EGS_FS$kubecontext")
+            if [ "$skip" != "true" ]; then
+                components+=("${name:-${section}[$index]}$EGS_FS$use_global$EGS_FS$kubeconfig$EGS_FS$kubecontext")
+            fi
         done < <(config_cluster_entries "$yaml_file" "${sections[@]}")
     fi
 
@@ -2718,9 +2722,9 @@ uninstall_check_clusters() {
         done
         echo "  Check the kubeconfig and context set for these clusters, and that this machine reaches their"
         echo "  API servers (for a slow link, set EGS_CONNECT_TIMEOUT, for example 30s). To leave out a cluster"
-        echo "  that is gone for good, remove its entries from $yaml_file or use the --skip-... option of the"
-        echo "  part that uses it (see --help). The global cluster (global_kubeconfig, global_kubecontext) is"
-        echo "  always used."
+        echo "  that is gone for good, set skip_installation: true on its entries in $yaml_file, or use the"
+        echo "  --skip-... option of the part that uses it (see --help). The global cluster (global_kubeconfig,"
+        echo "  global_kubecontext) is always used."
         exit 1
     fi
 }

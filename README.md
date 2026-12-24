@@ -856,9 +856,11 @@ cluster_registration:
 
 Before it deletes anything, the uninstall asks each cluster it works on once, all at the same time
 (one request each, given up after `EGS_CONNECT_TIMEOUT`, default `10s`). If one does not answer or
-does not accept the credentials, it stops with a list and nothing is deleted. To uninstall without a
-cluster that is gone for good, remove its entries from the config, or skip the part that uses it with
-its `--skip-...` option (`./egs-uninstall.sh --help` lists them). The global cluster is always used.
+does not accept the credentials, it stops with a list and nothing is deleted. Clusters that only
+components with `skip_installation: true` use are not asked. To uninstall without a cluster that is
+gone for good, set `skip_installation: true` on its entries in the config, or skip the part that uses
+it with its `--skip-...` option (`./egs-uninstall.sh --help` lists them). The global cluster is always
+used.
 
 ---
 

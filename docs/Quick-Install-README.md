@@ -599,7 +599,7 @@ run with `--preserve-config` (without it the config is generated again and the e
   the clusters all at the same time, so its wait is the same for one cluster that does not answer or
   for several. Set it higher for slow links, for example `EGS_CONNECT_TIMEOUT=30s`. `egs-uninstall.sh`
   makes the same check for each cluster it works on before it deletes anything, and stops if one
-  fails.
+  fails. Components with `skip_installation: true` are left out of both checks.
 
 ### Using a Local Checkout (`--local-repo`)
 
