@@ -1388,7 +1388,7 @@ All workers are automatically added to the `kubeslice_worker_egs` array in the g
 
 When using `--register-worker` to add a new worker cluster:
 - **Automatic Duplicate Removal**: If a worker with the same name already exists in the configuration, all duplicate entries are automatically removed before adding the new worker
-- **Preserved Workers**: Existing workers (not being re-registered) automatically have `skip_installation=true` to prevent reinstallation
+- **Preserved Workers**: Existing workers (not being re-registered) automatically have `skip_installation=true` to prevent reinstallation. The uninstaller leaves them alone too: set it to `false` for each worker you want to uninstall
 - **New Worker**: The newly registered worker has `skip_installation=false` (unless `--skip-worker` flag is provided) so it will be installed
 - **No Manual Cleanup Required**: The script handles all duplicate detection and removal automatically
 
@@ -1571,6 +1571,20 @@ The registration process validates:
 - ✅ Required parameters are provided — e.g. `--register-cluster-name` is **required**; omitting it exits early with `❌ ERROR: --register-cluster-name is required for --register-worker`
 
 Fatal validations display a clear error message and exit early (with temporary-file cleanup). Worker-connectivity is intentionally non-fatal so registration can complete before the worker is reachable.
+
+### Remove a Worker Cluster
+
+This removes one worker and leaves the controller, the UI and the other workers running.
+
+1. In the EGS UI, take the worker out of every workspace that uses it: open the workspace, click **Edit**, then **Edit Workspace**, and use the minus button next to the worker. Delete workspaces that run only on this worker. EGS refuses to unregister a cluster that a workspace still uses.
+2. Open the `egs-installer-config.yaml` that added the worker. The controller, the UI and all other workers must have `skip_installation: true`. The installer sets this when it adds a worker to an existing controller.
+3. Run the uninstaller with these two flags:
+
+```bash
+./egs-uninstall.sh --input-yaml egs-installer-config.yaml --skip-delete-slices --skip-project-deletion
+```
+
+> ⚠️ Without the two flags, the uninstaller also deletes every workspace and the project on the controller cluster.
 
 ---
 
@@ -1853,7 +1867,8 @@ helm install prometheus prometheus-community/kube-prometheus-stack \
 ### Complete Reinstall
 
 ```bash
-# 1. Uninstall existing components (if egs-installer-config.yaml exists)
+# 1. Uninstall existing components (if egs-installer-config.yaml exists).
+#    Components with skip_installation: true stay installed; set it to false to remove them too.
 bash egs-uninstall.sh --input-yaml egs-installer-config.yaml
 
 # 2. Run installer again

@@ -781,6 +781,9 @@ cluster_registration:
 
 ⚠️ **Warning:** This removes **all EGS resources** including slices, GPRs, and custom resources.
 
+- Components with `skip_installation: true` in the config stay installed, with their namespaces and data. To remove one of them too, set it to `false` first.
+- To remove one worker cluster and keep the rest, see [Remove a Worker Cluster](docs/Quick-Install-README.md#remove-a-worker-cluster).
+
 ```bash
 ./egs-uninstall.sh --input-yaml egs-installer-config.yaml
 ```
