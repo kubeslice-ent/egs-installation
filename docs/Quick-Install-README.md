@@ -1626,7 +1626,7 @@ Fatal validations display a clear error message and exit early (with temporary-f
 
 This removes one worker and leaves the controller, the UI and the other workers running.
 
-1. In the EGS UI, take the worker out of every workspace. EGS refuses to unregister a cluster that a workspace still uses.
+1. In the EGS UI, take the worker out of every workspace that uses it: open the workspace, click **Edit**, then **Edit Workspace**, and use the minus button next to the worker. Delete workspaces that run only on this worker. EGS refuses to unregister a cluster that a workspace still uses.
 2. Open the `egs-installer-config.yaml` that added the worker. The controller, the UI and all other workers must have `skip_installation: true`. The installer sets this when it adds a worker to an existing controller.
 3. Run the uninstaller with these two flags:
 
