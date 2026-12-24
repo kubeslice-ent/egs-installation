@@ -1202,6 +1202,15 @@ display_summary() {
     echo "========================================="
 }
 
+# OpenShift 4.19 and later manages the Gateway API CRDs itself. An admission policy of its Ingress Operator refuses any
+# other writer, so Helm can't install the Envoy Gateway chart's crds/ directory there.
+openshift_manages_gateway_api_crds() {
+    local kubeconfig_path=$1
+    local kubecontext=$2
+    kubectl --kubeconfig "$kubeconfig_path" --context "$kubecontext" get validatingadmissionpolicy \
+        openshift-ingress-operator-gatewayapi-crd-admission >/dev/null 2>&1
+}
+
 install_or_upgrade_helm_chart() {
     local skip_installation=$1
     local release_name=$2
@@ -1497,6 +1506,19 @@ EOF
         echo "Using merged values file: $values_file"
     else
         echo "Skipping values file as it is not valid: $values_file"
+    fi
+
+    # Envoy Gateway on OpenShift 4.19+: use the cluster's Gateway API CRDs and install only Envoy Gateway's own
+    if [ -d "$chart_name/crds/generated" ] && [ "$(basename "$chart_name")" = "gateway-helm" ] \
+        && openshift_manages_gateway_api_crds "$kubeconfig_path" "$kubecontext"; then
+        echo "ℹ️  OpenShift manages the Gateway API CRDs on this cluster. Installing only Envoy Gateway's own CRDs."
+        if ! kubectl --kubeconfig "$kubeconfig_path" --context "$kubecontext" \
+            apply --server-side --force-conflicts -f "$chart_name/crds/generated/"; then
+            echo "❌ Error: Failed to install Envoy Gateway's CRDs."
+            exit 1
+        fi
+        [ "$helm_flags" = "null" ] && helm_flags=""
+        [[ " $helm_flags " == *" --skip-crds "* ]] || helm_flags="$helm_flags --skip-crds"
     fi
 
     # Append additional Helm flags
