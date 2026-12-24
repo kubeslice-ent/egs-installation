@@ -1367,6 +1367,11 @@ delete_manifests_from_yaml() {
         skip_on_verify_fail=$(yq e ".manifests[$index].skip_on_verify_fail" "$yaml_file")
         namespace=$(yq e ".manifests[$index].namespace" "$yaml_file")
 
+        if [ "$skip_installation" = "true" ]; then
+            echo "⏩ Manifest '$appname' has skip_installation: true. Leaving its resources as they are." >&2
+            continue
+        fi
+
         # Call the kubeaccess_precheck function and capture output
         read -r kubeconfig_path kubecontext < <(kubeaccess_precheck \
             "$appname" \
@@ -2538,7 +2543,7 @@ if [ -n "$EGS_INPUT_YAML" ]; then
         echo "🧹 Pre-uninstall: pruning stale pods in EGS namespaces..." >&2
         for pre_ns in "$KUBESLICE_CONTROLLER_NAMESPACE" "$KUBESLICE_UI_NAMESPACE" \
             $(yq e '.kubeslice_worker_egs[].namespace' "$EGS_INPUT_YAML" 2>/dev/null) \
-            $(yq e '.additional_apps[].namespace' "$EGS_INPUT_YAML" 2>/dev/null); do
+            $(yq e '.additional_apps[] | select(.skip_installation != true) | .namespace' "$EGS_INPUT_YAML" 2>/dev/null); do
             [[ -z "$pre_ns" || "$pre_ns" == "null" ]] && continue
             prune_stale_pods_in_namespace "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$pre_ns"
         done
@@ -2624,7 +2629,14 @@ if [ "$ENABLE_INSTALL_ADDITIONAL_APPS" = "true" ]  && [ "$SKIP_ADDITIONAL_APPS" 
         specific_use_local_charts=$(echo "$app" | yq e '.specific_use_local_charts' -)
         kubeconfig=$(echo "$app" | yq e '.kubeconfig' -)
         kubecontext=$(echo "$app" | yq e '.kubecontext' -)
-        
+
+        # skip_installation: true means this install doesn't own the application, so its namespace and data stay too.
+        # In a worker's config these entries can point at the controller cluster's database and monitoring.
+        if [ "$skip_installation" = "true" ]; then
+            echo "⏩ '$app_name' has skip_installation: true. Leaving its release and namespace '$namespace' as they are." >&2
+            continue
+        fi
+
         continue_on_error uninstall_helm_chart_and_cleanup "$skip_installation" "$release_name" "$namespace" "$use_global_kubeconfig" "$kubeconfig" "$kubecontext" "$verify_install" "$verify_install_timeout" "$skip_on_verify_fail"
          if [ "$SKIP_DELETE_K8S_OBJECTS" != "true" ]; then
             continue_on_error delete_kubernetes_objects
@@ -2674,6 +2686,12 @@ if [ "$ENABLE_INSTALL_WORKER" = "true" ] && [ "$SKIP_WORKER_UNINSTALL" != "true"
         kubeconfig=$(echo "$worker" | yq e '.kubeconfig' -)
         kubecontext=$(echo "$worker" | yq e '.kubecontext' -)
 
+        # Adding a worker marks the ones that are already installed with skip_installation: true
+        if [ "$skip_installation" = "true" ]; then
+            echo "⏩ Worker '$worker_name' has skip_installation: true, so it stays installed. Set it to false to uninstall this worker." >&2
+            continue
+        fi
+
         # Now call the install_or_upgrade_helm_chart function in a similar fashion to the controller
         continue_on_error uninstall_helm_chart_and_cleanup "$skip_installation" "$release_name" "$namespace" "$use_global_kubeconfig" "$kubeconfig" "$kubecontext" "$verify_install" "$verify_install_timeout" "$skip_on_verify_fail"
         if [ "$SKIP_CLEANUP_CUSTOM_RESOURCE_WEBHOOKS" != "true" ]; then
@@ -2717,7 +2735,9 @@ fi
 
 
 # Process kubeslice-controller uninstallation if enabled
-if [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$SKIP_CONTROLLER_UNINSTALL" != "true" ]; then
+if [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$KUBESLICE_CONTROLLER_SKIP_INSTALLATION" = "true" ]; then
+    echo "⏩ The controller has skip_installation: true, so its release and CRDs stay installed. Set it to false to uninstall them." >&2
+elif [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$SKIP_CONTROLLER_UNINSTALL" != "true" ]; then
     continue_on_error uninstall_helm_chart_and_cleanup "$KUBESLICE_CONTROLLER_SKIP_INSTALLATION" "$KUBESLICE_CONTROLLER_RELEASE_NAME" "$KUBESLICE_CONTROLLER_NAMESPACE" "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT" "$KUBESLICE_CONTROLLER_VERIFY_INSTALL" "$KUBESLICE_CONTROLLER_VERIFY_INSTALL_TIMEOUT" "$KUBESLICE_CONTROLLER_SKIP_ON_VERIFY_FAIL"
    if [ "$SKIP_CLEANUP_CUSTOM_RESOURCE_WEBHOOKS" != "true" ]; then
     api_groups=("gpr.kubeslice.io" "inventory.kubeslice.io" "controller.kubeslice.io" "worker.kubeslice.io" "aiops.kubeslice.io" "networking.kubeslice.io")
@@ -2729,7 +2749,9 @@ if [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$SKIP_CONTROLLER_UNINSTALL" !
 fi
 
 # Process kubeslice-ui uninstallation if enabled
-if [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$SKIP_UI_UNINSTALL" != "true" ]; then
+if [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$KUBESLICE_UI_SKIP_INSTALLATION" = "true" ]; then
+    echo "⏩ The UI has skip_installation: true, so it stays installed. Set it to false to uninstall it." >&2
+elif [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$SKIP_UI_UNINSTALL" != "true" ]; then
     continue_on_error uninstall_helm_chart_and_cleanup "$KUBESLICE_UI_SKIP_INSTALLATION" "$KUBESLICE_UI_RELEASE_NAME" "$KUBESLICE_UI_NAMESPACE" "$KUBESLICE_UI_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_UI_KUBECONFIG" "$KUBESLICE_UI_KUBECONTEXT" "$KUBESLICE_UI_VERIFY_INSTALL" "$KUBESLICE_UI_VERIFY_INSTALL_TIMEOUT" "$KUBESLICE_UI_SKIP_ON_VERIFY_FAIL"
     namespace="$KUBESLICE_UI_NAMESPACE"
      if [ "$SKIP_DELETE_K8S_OBJECTS" != "true" ]; then

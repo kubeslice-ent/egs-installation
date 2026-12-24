@@ -699,6 +699,9 @@ curl -fsSL "https://raw.githubusercontent.com/kubeslice-ent/egs-installation/$BR
 > worker cluster (using that worker's kubeconfig) by default. This prevents the
 > worker-operator from crash-looping on a missing CRD. No extra flag is needed —
 > use `--skip-worker-envoy` only if you intentionally want to opt out.
+>
+> OpenShift 4.19 and later manages the Gateway API CRDs itself. The installer
+> detects this and adds only Envoy Gateway's own CRDs.
 
 **Important**: 
 - `--skip-postgresql` works the same in both modes (PostgreSQL is only on controller)
@@ -742,7 +745,7 @@ curl -fsSL "https://raw.githubusercontent.com/kubeslice-ent/egs-installation/$BR
 | `--controller-endpoint URL` | Override the controller API endpoint that gets **embedded in each worker onboarding secret** (`controllerEndpoint`). Required when the controller kubeconfig server is `127.0.0.1`/`localhost` (single-node K3s/kubeadm) and workers run in another network; also useful for Rancher or custom API server URLs. See [Multi-Cluster Network Requirements](#-multi-cluster-network-requirements). | Auto-detected from kubeconfig | No |
 | `--worker-endpoint URL` | Override the auto-detected worker cluster API endpoint (can be specified multiple times, matches order of `--worker-kubeconfig`) | Auto-detected from kubeconfig | No |
 | `--ui-service-type TYPE` | Set UI proxy service type: `LoadBalancer`, `NodePort`, or `ClusterIP`. **The generated config ships `NodePort` by default** (verified on K3s/bare-metal); pass this flag to override (e.g. `LoadBalancer` on clusters with a cloud LB controller). Invalid values are rejected. | `NodePort` (from config template) | No |
-| `--worker-openshift` | Install for OpenShift worker clusters. In the generated config it sets: worker chart OpenShift mode (`kubeslice_worker_egs[].inline_values.global.profile.openshift: true`: `anyuid`/`privileged` SCC bindings for the `spire` and `kubeslice-system` service accounts, `PROFILE_OPENSHIFT` for the NSM webhook); privileged NSM (`nsmgr`, admission webhook) and SPIRE server (as root); and, on the OpenShift clusters, node-exporter on port 9101 (OpenShift's own uses 9100), no prometheus-operator admission webhooks/TLS, and Envoy Gateway UID/GID left to the SCC. The OpenShift clusters are the worker clusters, plus the controller cluster in single-cluster mode or when it runs OpenShift (detected). **Without this flag none of these are set**: the config template is the same for every Kubernetes distribution. **It applies to every worker cluster: mixed OpenShift and non-OpenShift workers are not supported.** With `--preserve-config` the config is used as it is: a config generated with this flag already has these settings (the installer says so); otherwise set them in the config (commented OpenShift blocks in `egs-installer-config.yaml`). | Off | Required on OpenShift |
+| `--worker-openshift` | Install for OpenShift worker clusters. In the generated config it sets: worker chart OpenShift mode (`kubeslice_worker_egs[].inline_values.global.profile.openshift: true`: `anyuid`/`privileged` SCC bindings for the `spire` and `kubeslice-system` service accounts, `PROFILE_OPENSHIFT` for the NSM webhook); privileged NSM (`nsmgr`, admission webhook) and SPIRE server (as root); and, on the OpenShift clusters, node-exporter on port 9101 (OpenShift's own uses 9100), no prometheus-operator admission webhooks/TLS, and Envoy Gateway UID/GID left to the SCC. It also sets the cloud type to `OPENSHIFT` when none is given or detected (the EGS UI can't save a cluster without one), and keeps `enable_custom_apps` off. The OpenShift clusters are the worker clusters, plus the controller cluster in single-cluster mode or when it runs OpenShift (detected). **Without this flag none of these are set**: the config template is the same for every Kubernetes distribution. **It applies to every worker cluster: mixed OpenShift and non-OpenShift workers are not supported.** With `--preserve-config` the config is used as it is: a config generated with this flag already has these settings (the installer says so); otherwise set them in the config (commented OpenShift blocks in `egs-installer-config.yaml`). | Off | Required on OpenShift |
 
 ---
 
@@ -1161,6 +1164,7 @@ GPU_NODES=$(kubectl get nodes -o json | jq -r '.items[] | select(.status.capacit
 **Behavior**:
 - **GPU nodes found**: Sets `enable_custom_apps: true`, installs GPU Operator (unless `--skip-gpu-operator`)
 - **No GPU nodes (CPU-only)**: Sets `enable_custom_apps: false`
+- **OpenShift (`--worker-openshift`)**: Always sets `enable_custom_apps: false`. The custom apps install Google's NVIDIA driver for GKE nodes; on OpenShift the NVIDIA GPU Operator installs the driver
 
 ### Cloud Provider Detection
 
@@ -1173,6 +1177,7 @@ kubectl get nodes -o jsonpath='{.items[0].spec.providerID}'
 - **User Override**: If `--cloud-provider` is provided, it takes precedence over auto-detection
 - **Linode**: If auto-detected as Linode, `cloudProvider` field is left empty (Linode-specific requirement)
 - **Other providers**: Sets `cloudProvider` to detected value (e.g., `gcp`, `aws`, `azure`)
+- **OpenShift (`--worker-openshift`)**: Sets `cloudProvider` to `OPENSHIFT` when nothing is given or detected, for example on bare metal
 - **Cloud Region**: Use `--cloud-region` to set the region (e.g., `us-west1`, `us-east-1`)
 
 ### Node Labeling
@@ -1432,7 +1437,7 @@ All workers are automatically added to the `kubeslice_worker_egs` array in the g
 
 When using `--register-worker` to add a new worker cluster:
 - **Automatic Duplicate Removal**: If a worker with the same name already exists in the configuration, all duplicate entries are automatically removed before adding the new worker
-- **Preserved Workers**: Existing workers (not being re-registered) automatically have `skip_installation=true` to prevent reinstallation
+- **Preserved Workers**: Existing workers (not being re-registered) automatically have `skip_installation=true` to prevent reinstallation. The uninstaller leaves them alone too: set it to `false` for each worker you want to uninstall
 - **New Worker**: The newly registered worker has `skip_installation=false` (unless `--skip-worker` flag is provided) so it will be installed
 - **No Manual Cleanup Required**: The script handles all duplicate detection and removal automatically
 
@@ -1503,7 +1508,7 @@ The `--register-worker` feature allows you to register a worker cluster with an 
 - `--controller-endpoint URL`: Override the controller API endpoint embedded in the worker onboarding secret (`controllerEndpoint`) — set this to a routable address when the controller kubeconfig uses `127.0.0.1`/`localhost` and the worker is in another network; also useful for Rancher. **Note:** this flag is only applied when the **Controller is installed/upgraded** (it writes `kubeslice.controller.endpoint` into the controller's Helm values). In **`--register-worker`‑only** mode the controller already exists, so this flag has **no effect** — the `controllerEndpoint` minted into new worker secrets comes from the controller's existing advertised endpoint. To change it, re-run the installer against the controller with `--controller-endpoint`.
 - `--worker-endpoint URL`: Override the auto-detected worker API endpoint (can be specified multiple times)
 - `--ui-service-type TYPE`: Set UI proxy service type (`LoadBalancer`, `NodePort`, or `ClusterIP`)
-- `--worker-openshift`: Install for OpenShift worker clusters: worker OpenShift mode (`global.profile.openshift: true`), privileged NSM and SPIRE, and OpenShift-safe Prometheus and Envoy Gateway values on the OpenShift clusters. Without it, none of these are set. It applies to every worker: mixed OpenShift and non-OpenShift workers are not supported
+- `--worker-openshift`: Install for OpenShift worker clusters: worker OpenShift mode (`global.profile.openshift: true`), privileged NSM and SPIRE, OpenShift-safe Prometheus and Envoy Gateway values on the OpenShift clusters, and the cloud type `OPENSHIFT` when none is given or detected. Without it, none of these are set. It applies to every worker: mixed OpenShift and non-OpenShift workers are not supported
 - `--skip-worker`: Skip worker installation (even if `--worker-kubeconfig` is provided)
 
 ### Linode Cluster Handling
@@ -1616,6 +1621,20 @@ The registration process validates:
 - ✅ Required parameters are provided — e.g. `--register-cluster-name` is **required**; omitting it exits early with `❌ ERROR: --register-cluster-name is required for --register-worker`
 
 Fatal validations display a clear error message and exit early (with temporary-file cleanup). Worker-connectivity is intentionally non-fatal so registration can complete before the worker is reachable.
+
+### Remove a Worker Cluster
+
+This removes one worker and leaves the controller, the UI and the other workers running.
+
+1. In the EGS UI, take the worker out of every workspace that uses it: open the workspace, click **Edit**, then **Edit Workspace**, and use the minus button next to the worker. Delete workspaces that run only on this worker. EGS refuses to unregister a cluster that a workspace still uses.
+2. Open the `egs-installer-config.yaml` that added the worker. The controller, the UI and all other workers must have `skip_installation: true`. The installer sets this when it adds a worker to an existing controller.
+3. Run the uninstaller with these two flags:
+
+```bash
+./egs-uninstall.sh --input-yaml egs-installer-config.yaml --skip-delete-slices --skip-project-deletion
+```
+
+> ⚠️ Without the two flags, the uninstaller also deletes every workspace and the project on the controller cluster.
 
 ---
 
@@ -1898,7 +1917,8 @@ helm install prometheus prometheus-community/kube-prometheus-stack \
 ### Complete Reinstall
 
 ```bash
-# 1. Uninstall existing components (if egs-installer-config.yaml exists)
+# 1. Uninstall existing components (if egs-installer-config.yaml exists).
+#    Components with skip_installation: true stay installed; set it to false to remove them too.
 bash egs-uninstall.sh --input-yaml egs-installer-config.yaml
 
 # 2. Run installer again
