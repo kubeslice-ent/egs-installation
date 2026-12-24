@@ -810,6 +810,20 @@ cluster_registration:
 ./egs-uninstall.sh --input-yaml egs-installer-config.yaml
 ```
 
+Components with `skip_installation: true` in the config stay installed, with their namespaces and data. To remove one of them too, set it to `false` first.
+
+### Remove one worker cluster
+
+1. In the EGS UI, take the worker out of every workspace. EGS refuses to unregister a cluster that a workspace still uses.
+2. Use the config that added this worker. The controller, the UI and all other workers must have `skip_installation: true` in it. The Quick Installer sets this when it adds a worker to an existing controller.
+3. Run the uninstaller with these two flags:
+
+```bash
+./egs-uninstall.sh --input-yaml egs-installer-config.yaml --skip-delete-slices --skip-project-deletion
+```
+
+> ⚠️ Without the two flags, the uninstaller also deletes every workspace and the project on the controller cluster.
+
 ---
 
 ## 📋 Quick Reference
