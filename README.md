@@ -11,6 +11,7 @@
 |---------|-------------|
 | [📚 Documentation](#-documentation) | All documentation links and guides |
 | [🚀 Overview](#-overview) | Installation methods comparison |
+| [✅ Pre-install Checklist](#-pre-install-checklist) | What to have ready before installing |
 | [Getting Started](#getting-started) | Prerequisites and initial setup |
 | [⚡ Quick Installer 🧪 (Beta)](#-quick-installer) | Single-command beta installation |
 | [📋 Config-Based Installer](#-config-based-installer) | YAML configuration-based installation |
@@ -58,6 +59,31 @@ The EGS Installer provides installation methods for deploying EGS components int
 | **📋 Config-Based Installer** | Production, teams, advanced setups | Version-controlled YAML configuration for repeatable, auditable installs | **[📖 Configuration Reference](docs/Configuration-README.md)** |
 
 All methods leverage **Helm** for package management, **kubectl** for Kubernetes interaction, and **yq** for YAML parsing.
+
+---
+
+## ✅ Pre-install Checklist
+
+Have these ready before running either installer. Before it installs anything, the installer checks
+that every cluster it works on answers, and items 1 to 4, and stops with a list of what is missing.
+
+| # | What | Without it | Check |
+|---|------|------------|-------|
+| 1 | **License** issued for the fingerprint of the **controller cluster**, applied as Secret `egs-license-file` in `kubeslice-controller`. `install-egs.sh` applies it from `--license-file`; with `egs-installer.sh` apply it first. See [EGS License Setup](docs/EGS-License-Setup.md) | The controller and UI install, then project creation fails with `Invalid License` | `kubectl -n kubeslice-controller get secret egs-license-file` |
+| 2 | **ingress-nginx with IngressClass `nginx` on every worker cluster** | Workload endpoints are not served | `kubectl get ingressclass nginx` |
+| 3 | **An endpoint domain for every worker cluster**: `*.<domain>` resolves to that cluster's ingress-nginx (a wildcard DNS record, or external-dns), and a certificate for `*.<domain>` is the ingress controller's default certificate | Endpoints get a domain that does not resolve | `aiops.predictorIngressDomain` of each worker in the config |
+| 4 | **A host name for the inference auth server** (it runs on the controller cluster) that every worker cluster can reach, with a certificate | Every API key check fails | `aiops.predictorAuthUrl` of each worker, or `kubeslice_controller_egs.inference_auth_ingress` to have the installer create its Ingress |
+| 5 | Tools and admin access to every cluster | The installer does not start | [Prerequisites](#prerequisites) |
+
+- **OpenShift:** the installer reads the values of items 3 and 4 from the clusters. The wildcard
+  route, the certificate and the auth route are still set up once.
+- **Other Kubernetes (EKS, GKE, AKS, LKE, on-premises):** set the values of items 3 and 4 in the
+  config. Steps: [Workload Endpoints and Service Profiles](docs/Workload-Endpoints-and-Service-Profiles.md)
+  (step 1, option B, and step 3).
+- Not using workload endpoints? Add `--skip-endpoint-check`: the install continues without items 2 to 4.
+- **Node size, known issue in 1.19.0:** the `kubetally-pricing-updater-job` on the controller cluster
+  sets no memory request or limit, and was OOMKilled on nodes with 6 GB of allocatable memory. Until
+  the chart sets them, give the controller cluster larger nodes.
 
 ---
 
@@ -271,7 +297,7 @@ kubeslice_controller_egs:
   verify_install_timeout: 30
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L75-L147)** for complete example.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L75-L161)** for complete example.
 
 #### PostgreSQL Configuration Options
 
@@ -326,7 +352,7 @@ kubeslice_ui_egs:
 > hand. The endpoint ingress, its certificate and the auth route are set up separately: see
 > [Workload Endpoints and Service Profiles](docs/Workload-Endpoints-and-Service-Profiles.md).
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L149-L229)** for complete example.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L163-L243)** for complete example.
 
 ---
 
@@ -378,7 +404,7 @@ kubeslice_worker_egs:
 > `egs-installer-config.yaml` (worker `nsm`, `prometheus`, `envoy-gateway`).
 > `install-egs.sh --worker-openshift` does this for you.
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L231-L326)** for complete example.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L245-L342)** for complete example.
 
 ---
 
@@ -490,7 +516,7 @@ additional_apps:
     verify_install: false
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L348-L490)** for complete additional_apps configuration.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L364-L506)** for complete additional_apps configuration.
 
 ⚠️ **Multi-Cluster Note:** For multi-cluster setups, you need additional entries for each worker cluster with their specific `kubeconfig` and `kubecontext`. See **[Multi-Cluster Example](multi-cluster-example.yaml)**.
 
@@ -552,7 +578,7 @@ commands:
       kubectl get nodes -o json | jq -r '.items[] | select(.status.capacity["nvidia.com/gpu"] != null) | .metadata.name' | xargs -I {} kubectl label nodes {} gke-no-default-nvidia-gpu-device-plugin=true cloud.google.com/gke-accelerator=true --overwrite || true
 ```
 
-📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L492-L564)** for complete manifests and commands configuration.
+📖 See **[egs-installer-config.yaml](egs-installer-config.yaml#L508-L580)** for complete manifests and commands configuration.
 
 ---
 
@@ -603,7 +629,22 @@ These optional settings are available in `egs-installer-config.yaml`:
 
 At the start of the run the installer prints the workload endpoint settings it used or could not
 find, and repeats what is still to do (a missing wildcard route, the auth route, values to set) at
-the end of the summary. To upgrade an existing installation with `helm`, and to deploy an AI gateway
+the end of the summary. Before installing anything it runs the checks of the
+[Pre-install Checklist](#-pre-install-checklist) and stops when one fails:
+
+| Option | Effect |
+|--------|--------|
+| `--preflight-only` | Run the checks, then stop without installing anything. Like a full run, it first writes into the config any unset endpoint setting it can work out: on OpenShift, and each worker's auth URL when `inference_auth_ingress` is enabled |
+| `--skip-endpoint-check` | Install without the workload endpoint settings and ingress class; endpoints do not work until they are set |
+| `--skip-license-check` | Do not check for the license secret |
+
+One run at a time per cluster: a run of the installers or of `egs-uninstall.sh` stops when another
+run on this machine is working on one of its clusters, or in the same directory; runs on other
+clusters go ahead ([details](docs/Quick-Install-README.md#preflight-checks)). The preflight asks the
+clusters all at the same time, so the ones that do not answer are reported together after
+`EGS_CONNECT_TIMEOUT` (default `10s`; set it higher for slow links).
+
+To upgrade an existing installation with `helm`, and to deploy an AI gateway
 and a model with a service profile, follow the
 [EGS Upgrade and AI Gateway Runbook](docs/EGS-Upgrade-and-AI-Gateway-Runbook.md).
 
@@ -812,6 +853,14 @@ cluster_registration:
 ```bash
 ./egs-uninstall.sh --input-yaml egs-installer-config.yaml
 ```
+
+Before it deletes anything, the uninstall asks each cluster it works on once, all at the same time
+(one request each, given up after `EGS_CONNECT_TIMEOUT`, default `10s`). If one does not answer or
+does not accept the credentials, it stops with a list and nothing is deleted. Clusters that only
+components with `skip_installation: true` use are not asked. To uninstall without a cluster that is
+gone for good, set `skip_installation: true` on its entries in the config, or skip the part that uses
+it with its `--skip-...` option (`./egs-uninstall.sh --help` lists them). The global cluster is always
+used.
 
 ---
 

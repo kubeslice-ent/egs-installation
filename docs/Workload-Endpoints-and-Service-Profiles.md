@@ -7,13 +7,21 @@ What a cluster needs, beyond the installer defaults, before these work:
   (Business critical) behind one endpoint, with a router in front.
 - **AI gateway**: a LiteLLM gateway that models can be linked to.
 
-The installer does not create the endpoint ingress, its certificate, DNS or the route to the auth
-server: do steps 1 to 3 once per environment. On OpenShift it reads the values of step 5 from the
-clusters, so nothing has to be typed into the config. On other Kubernetes set them by hand.
+The installer does not create the endpoint ingress, its certificate or DNS: do steps 1 to 3 once
+per environment. On OpenShift it reads the values of step 5 from the clusters, so nothing has to be
+typed into the config. On other Kubernetes set them in the config; the installer can also create the
+Ingress for the auth server (step 3).
+
+Before it installs anything, the installer checks these values and the ingress class on every
+worker cluster, and stops with a list of what is missing (step 5, "Preflight checks").
 
 Status of this guide: steps 1 to 4 describe what runs on the OpenShift development clusters, where
-the features were tested end to end. A plain Kubernetes ingress (step 1, option B) and the bundled
-ingress controller (`ingress-nginx.enabled` in the worker chart) were not tested there.
+the features were tested end to end. Other Kubernetes (step 1, option B) was run on LKE with 1.19.0:
+external-dns, cert-manager, a wildcard certificate and an ingress-nginx not installed with the
+command in step 1, with the auth server Ingress created by hand. The installer option for that
+Ingress (`inference_auth_ingress`, step 3) creates the same Ingress; it was tested against a local
+cluster only. The bundled ingress controller (`ingress-nginx.enabled` in the worker chart) was not
+tested.
 
 ## Names used below
 
@@ -83,9 +91,28 @@ oc -n nginx-system create route passthrough inference-wildcard \
 
 DNS: a wildcard record `*.<endpoint-domain>` pointing at the OpenShift router of that cluster.
 
-**B. Other Kubernetes** (not tested with this release). Install the controller with
-`controller.service.type=LoadBalancer` instead of `ClusterIP`, and point the wildcard record
-`*.<endpoint-domain>` at the load balancer address.
+**B. Other Kubernetes** (EKS, GKE, AKS, LKE, on-premises). Install ingress-nginx with a load
+balancer in front: in the command above use `controller.service.type=LoadBalancer` instead of
+`ClusterIP`, and `controller.publishService.enabled=true` instead of `false` (every Ingress then
+reports the load balancer address, which external-dns reads).
+
+```bash
+# the load balancer address that DNS points at
+kubectl -n nginx-system get svc ingress-nginx-controller \
+  -o jsonpath='{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}{"\n"}'
+```
+
+DNS, one of:
+
+- a wildcard record `*.<endpoint-domain>` pointing at that address, or
+- [external-dns](https://github.com/kubernetes-sigs/external-dns) watching Ingresses: it creates a
+  record for every endpoint host as the endpoint is created, and for `<auth-host>` (step 3).
+
+Check that the IngressClass is there (the installer stops when it is missing):
+
+```bash
+kubectl get ingressclass nginx
+```
 
 ## 2. Certificate for the endpoint domain
 
@@ -99,6 +126,24 @@ kubectl -n nginx-system create secret tls nginx-tls \
 
 The certificate must cover `*.<endpoint-domain>`. Without the secret the controller serves its own
 self-signed certificate and clients cannot verify the endpoints.
+
+With [cert-manager](https://cert-manager.io), let it write that secret. A wildcard certificate needs
+an issuer that solves DNS-01 challenges:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: nginx-tls
+  namespace: nginx-system
+spec:
+  secretName: nginx-tls
+  dnsNames:
+    - "*.<endpoint-domain>"
+  issuerRef:
+    kind: ClusterIssuer
+    name: <dns01-cluster-issuer>
+```
 
 **If the certificate is signed by a private CA**, two platform components on the controller cluster
 must trust that CA. Put the CA certificate (PEM, all CAs in one file if the worker clusters use
@@ -135,7 +180,39 @@ The Service exists once the controller is installed, so create the route after t
 the installer. The installer prints this command with the host name filled in while the route is
 missing. The workers can be installed before the route exists; endpoints answer once it is there.
 
-Other Kubernetes: expose the same Service through an Ingress or a load balancer.
+Other Kubernetes: expose the same Service through an Ingress. `<auth-host>` must resolve to the
+ingress controller of the controller cluster from every worker cluster (a DNS record, or
+external-dns), with a certificate for it. Either let the installer create the Ingress, in
+`egs-installer-config.yaml`:
+
+```yaml
+kubeslice_controller_egs:
+  inference_auth_ingress:
+    enabled: true
+    host: "<auth-host>"
+    ingress_class: "nginx"                         # IngressClass on the controller cluster
+    tls_secret: ""                                 # empty: the ingress controller's default certificate
+    annotations: {}                                # e.g. cert-manager.io/cluster-issuer: <issuer>
+```
+
+It creates Ingress `egs-inference-auth` after installing the controller, and sets
+`aiops.predictorAuthUrl` of every worker to `https://<auth-host>/validate` where it is not set. The
+Ingress routes `/validate` only (`pathType: Exact`): the workers call nothing else on the auth
+server, so nothing else of it is exposed. Name a `tls_secret` when the default certificate does not
+cover `<auth-host>`; with a cert-manager annotation, cert-manager creates that secret. Or create the
+same Ingress yourself once the controller is installed:
+
+```bash
+kubectl -n kubeslice-controller create ingress egs-inference-auth --class=nginx \
+  --rule="<auth-host>/validate=egs-inference-auth-server:http,tls=<tls-secret>"
+```
+
+(leave out `,tls=<tls-secret>` when the default certificate covers `<auth-host>`; without a `*`
+after the path, the path type is `Exact`).
+
+Use one Ingress per auth host. Before you enable `inference_auth_ingress`, delete an Ingress you
+created by hand for `<auth-host>`: ingress-nginx refuses a second Ingress with the same host and
+path, and the preflight check stops the run while another Ingress has rules for that host.
 
 The URL the workers use is `https://<auth-host>/validate`.
 
@@ -178,7 +255,8 @@ A value you set yourself is never changed. The installer also lists what is stil
 wildcard route, the auth route) at the start and again in the summary at the end of the run.
 
 **Other Kubernetes: set them by hand.** The api-gw domain is still taken from the workers, so only
-the worker values are needed. While a value is missing the installer says which one.
+the worker values are needed, and `aiops.predictorAuthUrl` is set for you when the installer creates
+the auth server Ingress (step 3).
 
 | Section | Value | Set to |
 |---|---|---|
@@ -195,6 +273,22 @@ extra. To set values by hand with it, run it with `--generate-config` first, edi
 
 An existing installation is changed the same way: edit the values and run the installer again; it
 upgrades the releases in place.
+
+**Preflight checks.** After filling in what it can, and before installing anything, the installer
+stops with a list of what is missing:
+
+| Check | When |
+|---|---|
+| Every cluster the run works on answers | No answer to one request within `EGS_CONNECT_TIMEOUT` (default `10s`), the cluster does not accept the credentials, or its kubeconfig or context in the config does not work. Cannot be skipped |
+| `aiops.predictorIngressDomain` and `aiops.predictorAuthUrl` of every worker it installs, and `kubeslice.apigw.workloadEndpointDomain` | Empty or still the `example.com` placeholder |
+| IngressClass `nginx` on every worker cluster it installs | Missing, unless that worker sets `ingress-nginx.enabled: true` (the worker chart then installs it) |
+| `inference_auth_ingress` (step 3), when enabled | Host name not valid, its IngressClass missing on the controller cluster, or another Ingress there already has rules for the host |
+| Secret `egs-license-file` in the controller namespace, when the run installs the controller, creates projects or registers clusters | Missing: the message gives the cluster fingerprint to request a license with |
+
+To install without workload endpoints, run with `--skip-endpoint-check` (both installers): the
+endpoint checks are skipped and the endpoints do not work until the values are set.
+`egs-installer.sh --skip-license-check` skips the license check, and
+`egs-installer.sh --input-yaml <config> --preflight-only` runs the checks without installing.
 
 ## 6. What a service profile deploys
 
@@ -245,10 +339,14 @@ of each tile or custom manifest.
 
 ```bash
 # worker: endpoint ingress and certificate
+kubectl get ingressclass nginx
 kubectl -n nginx-system get deploy ingress-nginx-controller
 kubectl -n nginx-system get secret nginx-tls
 kubectl -n kubeslice-system get deploy aiops-operator \
   -o jsonpath='{range .spec.template.spec.containers[*].env[?(@.name=="PREDICTOR_INGRESS_DOMAIN")]}{.value}{"\n"}{end}'
+
+# controller: the auth server Ingress (other Kubernetes)
+kubectl -n kubeslice-controller get ingress egs-inference-auth
 
 # controller: domain and CA settings
 kubectl -n kubeslice-controller get deploy kubeslice-api-gw \
