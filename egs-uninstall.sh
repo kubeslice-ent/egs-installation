@@ -1367,6 +1367,11 @@ delete_manifests_from_yaml() {
         skip_on_verify_fail=$(yq e ".manifests[$index].skip_on_verify_fail" "$yaml_file")
         namespace=$(yq e ".manifests[$index].namespace" "$yaml_file")
 
+        if [ "$skip_installation" = "true" ]; then
+            echo "⏩ Manifest '$appname' has skip_installation: true. Leaving its resources as they are." >&2
+            continue
+        fi
+
         # Call the kubeaccess_precheck function and capture output
         read -r kubeconfig_path kubecontext < <(kubeaccess_precheck \
             "$appname" \
