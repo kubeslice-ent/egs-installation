@@ -713,6 +713,17 @@ rules:
       - get
       - list
       - watch
+  # The operator binds kubeslice-multinet-gateway-cleanup (below) to each slice's Envoy Gateway in its
+  # <slice>-multinet-gateway namespace. bind on that one ClusterRole is all it needs; it never holds
+  # deletecollection itself.
+  - apiGroups:
+      - rbac.authorization.k8s.io
+    resources:
+      - clusterroles
+    resourceNames:
+      - kubeslice-multinet-gateway-cleanup
+    verbs:
+      - bind
   - apiGroups:
       - gateway.envoyproxy.io
     resources:
@@ -722,6 +733,9 @@ rules:
       - backendtrafficpolicies
       - securitypolicies
       - backendtlspolicies
+      - envoyextensionpolicies
+      - backends
+      - httproutefilters
     verbs:
       - get
       - list
@@ -738,6 +752,8 @@ rules:
       - backendtrafficpolicies/status
       - securitypolicies/status
       - backendtlspolicies/status
+      - envoyextensionpolicies/status
+      - backends/status
     verbs:
       - update
   - apiGroups:
@@ -833,6 +849,37 @@ rules:
     verbs:
       - bind
 {{- end }}
+---
+# Envoy Gateway v1.6 bulk-deletes its proxy objects. Not bound cluster-wide: the operator binds it with a
+# RoleBinding in each <slice>-multinet-gateway namespace only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeslice-multinet-gateway-cleanup
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - serviceaccounts
+      - services
+      - configmaps
+    verbs:
+      - deletecollection
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+      - daemonsets
+    verbs:
+      - deletecollection
+  - apiGroups:
+      - autoscaling
+      - policy
+    resources:
+      - horizontalpodautoscalers
+      - poddisruptionbudgets
+    verbs:
+      - deletecollection
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

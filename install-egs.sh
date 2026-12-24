@@ -323,6 +323,15 @@ component_present() {
     return 1
 }
 
+# OpenShift outside a public cloud has no provider ID on its nodes. The EGS UI refuses to save a cluster that has no
+# cloud type, so use its OpenShift type unless the user or the detection gave one.
+default_openshift_cloud_provider() {
+    if [ "$WORKER_OPENSHIFT" = "true" ] && [ -z "$CLOUD_PROVIDER" ]; then
+        CLOUD_PROVIDER="OPENSHIFT"
+        print_info "Cloud provider: OPENSHIFT (from --worker-openshift; set another one with --cloud-provider)"
+    fi
+}
+
 # Function to register worker cluster with controller
 register_worker_cluster() {
     print_info "Registering worker cluster with controller..."
@@ -388,6 +397,8 @@ register_worker_cluster() {
             fi
         fi
     fi
+
+    default_openshift_cloud_provider
 
     # Check if project namespace exists
     PROJECT_NAMESPACE="kubeslice-$REGISTER_PROJECT_NAME"
@@ -1509,6 +1520,13 @@ else
     ENABLE_CUSTOM_APPS="false"
 fi
 
+# The custom apps in the config template are for GKE: Google's NVIDIA driver installer and the quota its pods need.
+# OpenShift gets its GPU drivers from the NVIDIA GPU Operator (openshift-gpu-stack.sh).
+if [ "$WORKER_OPENSHIFT" = "true" ] && [ "$ENABLE_CUSTOM_APPS" = "true" ]; then
+    ENABLE_CUSTOM_APPS="false"
+    print_info "Custom apps stay off on OpenShift: they install Google's NVIDIA driver for GKE nodes"
+fi
+
 # Set cloud provider in config (exclude Linode - keep it empty for Linode clusters)
 # Only auto-detect if user didn't provide --cloud-provider flag
 if [ -z "$CLOUD_PROVIDER" ]; then
@@ -1522,6 +1540,7 @@ if [ -z "$CLOUD_PROVIDER" ]; then
 else
     print_success "Using user-provided cloud provider: $CLOUD_PROVIDER"
 fi
+default_openshift_cloud_provider
 
 # Update egs-installer-config.yaml with detected values
 print_info "Updating EGS configuration..."
