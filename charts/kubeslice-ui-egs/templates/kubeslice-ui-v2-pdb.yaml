@@ -1,4 +1,5 @@
-{{- if (.Values.kubeslice.uiv2.podDisruptionBudget | default dict).enabled }}
+{{- /* Only with non-empty labels: an empty matchLabels would select every pod in the namespace. */ -}}
+{{- if and (.Values.kubeslice.uiv2.podDisruptionBudget | default dict).enabled .Values.kubeslice.uiv2.labels }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
