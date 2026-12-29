@@ -67,7 +67,11 @@ spec:
             {{- if .Values.kubeslice.apigw.env }}
             {{- range .Values.kubeslice.apigw.env }}
             - name: {{ .name }}
-              value: {{ .value }}
+              {{- if .valueFrom }}
+              valueFrom: {{- toYaml .valueFrom | nindent 16 }}
+              {{- else }}
+              value: {{ .value | quote }}
+              {{- end }}
             {{- end }}
             {{- end }}
             - name: KUBESLICE_METRIC_JOB_VALUE

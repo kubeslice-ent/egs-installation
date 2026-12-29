@@ -1,0 +1,6 @@
+apiVersion: v2
+name: egs-sandbox-controller
+description: EGS AI Sandbox Manager on the controller cluster (sandbox API behind the gateway, quotas, warm pools, metering) and the SandboxTemplate CRD. Install egs-sandbox-worker on each worker cluster.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

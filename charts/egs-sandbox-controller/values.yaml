@@ -1,0 +1,39 @@
+# Harbor caches Docker Hub (no anonymous pull limits). Pin the digest: "dev" moves on rebuild. linux/amd64 only.
+image:
+  repository: harbor.saas1.smart-scaler.io/avesha/aveshadev/egs-sandbox-manager
+  tag: dev
+  digest: sha256:13dda2753781f533087a594f6e616cf79ab47e84d7c1a85e626a5a45f28f19e2
+  pullPolicy: IfNotPresent
+# One leader (Lease egs-sandbox-manager in the release namespace); standbys forward to it.
+replicas: 2
+# Secret with SANDBOX_MANAGER_TOKEN (the gateway's bearer, same value as the gateway's
+# SANDBOX_MANAGER_TOKEN), SANDBOX_TOKEN_SECRET (signs envd tokens) and optionally DATABASE_URL
+# (Postgres for metering; the manager creates its table). Not created by the chart.
+existingSecret: egs-sandbox-manager
+# Secret with one kubeconfig file per worker cluster, mounted at /etc/egs-sandbox-manager/kubeconfigs/<key>.
+kubeconfigSecret: egs-sandbox-manager-kubeconfigs
+# The manager's config file (see config/example.yaml in the repo).
+config:
+  clusters: []
+  #  - name: worker-1
+  #    kubeconfig: /etc/egs-sandbox-manager/kubeconfigs/worker-1
+  #    namespace: egs-sandboxes
+  #    isGPU: false
+  #    sandboxDomain: sandbox.worker-1.example.com   # wildcard DNS + cert at the worker's router ingress
+  #    capacity: {cpu: 96, memoryGiB: 768, gpus: 0}
+  #    # EGS taints its nodes; without this sandboxes only run on untainted nodes.
+  #    tolerations: [{key: kubeslice.io/egs, operator: Exists, effect: NoSchedule}]
+  envd:
+    image: harbor.saas1.smart-scaler.io/avesha/aveshadev/egs-envd:304090c@sha256:7dda8596c65885e05d6a3696e98c283d223d641cabb8ab8c25c61e6777bb7294
+    port: 49983
+  # The egress gateway the worker chart installs. Without it, hostname egress entries are ignored.
+  egress:
+    proxy: egs-sandbox-egress.egs-sandboxes.svc.cluster.local:3128
+  quotas:
+    default: {cpu: 32, memoryGiB: 128, gpus: 0, poolMembers: 10}
+    workspaces: {}
+resources:
+  requests: {cpu: 50m, memory: 64Mi}
+  limits: {memory: 256Mi}
+tolerations: []
+nodeSelector: {}

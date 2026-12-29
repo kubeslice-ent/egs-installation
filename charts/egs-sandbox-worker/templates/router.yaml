@@ -1,0 +1,141 @@
+# Generated from config/deploy/router.yaml; keep the two in step.
+# EGS sandbox router on each worker cluster (with agent-sandbox installed). Proxies
+# `<port>-<sandboxID>.<domain>` to the sandbox pod, e.g. 49983-sbx-885d58a726a2.sbx.worker-1.example.com
+# reaches envd. Set the cluster's sandboxDomain in the manager config to the Ingress host's suffix.
+#
+# NetworkPolicy: sandboxes use agent-sandbox's Managed NetworkPolicy (one per SandboxTemplate).
+# Found in agent-sandbox v1.0.15 (extensions/controllers/sandboxtemplate_controller.go):
+#   - template without spec.networkPolicy: default policy allows ingress ONLY from pods labelled
+#     app=sandbox-router in the namespace named agent-sandbox-system (kubernetes.io/metadata.name).
+#   - template with spec.networkPolicy (EGS always sets it, for egress): ingress is exactly
+#     spec.networkPolicy.ingress, and empty means deny all, so nothing reaches the pods, router included.
+# So the router runs in agent-sandbox-system with app=sandbox-router (matches the default peer), and
+# EGS-rendered templates must add that same peer to spec.networkPolicy.ingress
+# (internal/backend/agentsandbox.go renderTemplate), or the router gets connection timeouts (502).
+# agent-sandbox rejects app=sandbox-router in claim AdditionalPodMetadata, so sandboxes cannot spoof it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: egs-sandbox-router
+  namespace: agent-sandbox-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: egs-sandbox-router
+  namespace: egs-sandboxes
+rules:
+  - apiGroups: [extensions.agents.x-k8s.io]
+    resources: [sandboxclaims]
+    verbs: [get, list, watch]
+  - apiGroups: [agents.x-k8s.io]
+    resources: [sandboxes]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: egs-sandbox-router
+  namespace: egs-sandboxes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: egs-sandbox-router
+subjects:
+  - kind: ServiceAccount
+    name: egs-sandbox-router
+    namespace: agent-sandbox-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egs-sandbox-router
+  namespace: agent-sandbox-system
+  labels: {app.kubernetes.io/name: egs-sandbox-router}
+spec:
+  replicas: {{ .Values.router.replicas }}  # stateless: each replica watches the claims itself
+  selector:
+    matchLabels: {app.kubernetes.io/name: egs-sandbox-router}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: egs-sandbox-router
+        app: sandbox-router  # the peer agent-sandbox's managed NetworkPolicy allows (see header)
+    spec:
+      serviceAccountName: egs-sandbox-router
+      {{- with .Values.tolerations }}
+      tolerations:
+{{ toYaml . | indent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+{{ toYaml . | indent 8 }}
+      {{- end }}
+      securityContext: {runAsNonRoot: true}
+      containers:
+        - name: router
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}{{ with .Values.image.digest }}@{{ . }}{{ end }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/router]
+          args: [--namespace=egs-sandboxes]
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: admin, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /healthz, port: admin}
+          livenessProbe:
+            httpGet: {path: /healthz, port: admin}
+            initialDelaySeconds: 30
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: egs-sandbox-router
+  namespace: agent-sandbox-system
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9090"
+spec:
+  selector: {app.kubernetes.io/name: egs-sandbox-router}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+    - {name: admin, port: 9090, targetPort: admin}
+---
+{{- if .Values.router.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: egs-sandbox-router
+  namespace: agent-sandbox-system
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"   # client streaming (envd StreamInput) must not wait for the whole body
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+spec:
+  ingressClassName: {{ .Values.router.ingress.className }}
+  tls:
+    - hosts: ["*.{{ .Values.router.ingress.host }}"]
+      secretName: {{ .Values.router.ingress.tlsSecret }}
+  rules:
+    - host: "*.{{ .Values.router.ingress.host }}"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: egs-sandbox-router
+                port: {name: http}
+{{- end }}

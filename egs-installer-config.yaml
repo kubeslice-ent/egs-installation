@@ -266,6 +266,36 @@ kubeslice_worker_egs:
 
 
 
+#### AI Sandbox Settings ####
+# Isolated sandboxes for AI agents, compatible with the E2B SDK. See docs/AI-Sandbox-README.md first:
+# each worker needs a gVisor (or Kata) RuntimeClass, a wildcard DNS name and a wildcard certificate.
+enable_install_sandbox: false                 # Install AI Sandbox after the workers
+egs_sandbox:
+  # Installed on a worker only if agent-sandbox is not there yet
+  agent_sandbox_manifest: "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.15/sandbox-with-extensions.yaml"
+  helm_flags: "--wait --timeout 5m"           # Additional Helm flags for both sandbox charts
+  manager:
+    inline_values:                            # Helm values for charts/egs-sandbox-controller
+      tolerations:
+        - {key: kubeslice.io/egs, operator: Exists, effect: NoSchedule}
+      config:
+        quotas:                               # CPU and memory limits set on the workspace in EGS take precedence
+          default: {cpu: 32, memoryGiB: 128, gpus: 0, poolMembers: 10}
+  workers:
+    - name: "worker-1"                        # Same name as in kubeslice_worker_egs; its kubeconfig is reused
+      sandbox_domain: ""                      # Mandatory, e.g. sandbox.worker-1.example.com (wildcard DNS and certificate for *.<this>)
+      api_server: ""                          # URL the controller uses to reach this worker's API server; blank: taken from the kubeconfig
+      is_gpu: false                           # Allow GPU templates on this cluster
+      tolerations:                            # Let sandboxes run on EGS nodes; remove to keep them on untainted nodes only
+        - {key: kubeslice.io/egs, operator: Exists, effect: NoSchedule}
+      inline_values:                          # Helm values for charts/egs-sandbox-worker
+        router:
+          ingress:
+            className: nginx
+            tlsSecret: wildcard-sandbox-tls   # Certificate for *.<sandbox_domain>, in namespace agent-sandbox-system
+        tolerations:
+          - {key: kubeslice.io/egs, operator: Exists, effect: NoSchedule}
+
 #### Define Projects ####
 projects:
   - name: "avesha"                              # Name of the Kubeslice project

@@ -1,0 +1,161 @@
+# Generated from config/deploy/egress.yaml; keep the two in step.
+# EGS sandbox egress gateway, on each worker cluster in the sandbox namespace (apply worker-rbac.yaml
+# first for the namespace): Envoy (dynamic forward proxy) plus the egs-egress sidecar that decides
+# each request from the sandbox template's allowlist. Sandboxes whose template lists hostnames reach
+# them only through it; set egress.proxy in the manager config to egs-sandbox-egress.egs-sandboxes.svc:3128.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: egs-sandbox-egress
+  namespace: egs-sandboxes
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: egs-sandbox-egress
+  namespace: egs-sandboxes
+rules:
+  # Callers are identified by pod IP; their allowlist is the pod's egress-hosts annotation.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: egs-sandbox-egress
+  namespace: egs-sandboxes
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: egs-sandbox-egress}
+subjects:
+  - {kind: ServiceAccount, name: egs-sandbox-egress, namespace: egs-sandboxes}
+  - {kind: ServiceAccount, name: egs-sandbox-egress, namespace: egs-sandbox-gateways}
+---
+# Workspace gateways: for a workspace whose templates list in-cluster services, the manager runs a
+# copy of the Deployment below here. The label lets NSM attach the copy to the workspace's slice.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: egs-sandbox-gateways
+  labels: {kubeslice.io/inject: "true"}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: egs-sandbox-egress
+  namespace: egs-sandbox-gateways
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egs-sandbox-egress
+  namespace: egs-sandboxes
+  labels: {app: egs-sandbox-egress}
+spec:
+  replicas: {{ .Values.egress.replicas }}
+  selector:
+    matchLabels: {app: egs-sandbox-egress}
+  template:
+    metadata:
+      labels: {app: egs-sandbox-egress}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        # Envoy reads its config only at start.
+        checksum/envoy: {{ include (print $.Template.BasePath "/egress-envoy.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: egs-sandbox-egress
+      {{- with .Values.tolerations }}
+      tolerations:
+{{ toYaml . | indent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+{{ toYaml . | indent 8 }}
+      {{- end }}
+      securityContext: {runAsNonRoot: true}
+      containers:
+        - name: envoy
+          image: "{{ .Values.egress.envoyImage }}"
+          args: [-c, /etc/envoy/envoy.yaml, --disable-hot-restart, --log-level, warn]
+          ports:
+            - {name: proxy, containerPort: 3128}
+          readinessProbe:
+            tcpSocket: {port: proxy}
+          livenessProbe:
+            tcpSocket: {port: proxy}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            runAsUser: 101
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: envoy-config, mountPath: /etc/envoy, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+        - name: egress
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}{{ with .Values.image.digest }}@{{ . }}{{ end }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/egress]
+          args: [--namespace=egs-sandboxes]
+          ports:
+            - {name: admin, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /healthz, port: admin}
+          livenessProbe:
+            httpGet: {path: /healthz, port: admin}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      volumes:
+        - name: envoy-config
+          configMap: {name: egs-sandbox-egress-envoy}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: egs-sandbox-egress
+  namespace: egs-sandboxes
+spec:
+  selector: {app: egs-sandbox-egress}
+  ports:
+    - {name: proxy, port: 3128, targetPort: proxy}
+---
+# The gateway may reach the internet and DNS, never cluster or private ranges; the API server for
+# the sidecar's pod watch is listed separately (set its address for your cluster).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egs-sandbox-egress
+  namespace: egs-sandboxes
+spec:
+  podSelector:
+    matchLabels: {app: egs-sandbox-egress}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        {{- range .Values.egress.apiServerCIDRs }}
+        - ipBlock: {cidr: {{ . }}}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: TCP, port: 6443}
