@@ -35,6 +35,109 @@ echo "=====================================EGS Installer Script execution starte
 # Exit immediately if a command exits with a non-zero status
 set -e
 
+# Each cluster connectivity check is a single request (GET /version) that gives up after this long,
+# so a cluster that does not answer is reported after about 10 seconds instead of the check
+# waiting forever. Set EGS_CONNECT_TIMEOUT (for example 30s) for slow links.
+EGS_CONNECT_TIMEOUT="${EGS_CONNECT_TIMEOUT:-10s}"
+
+# ── One run at a time per cluster ───────────────────────────────────────────────────────────
+# Two runs on the same cluster break each other (Helm: "another operation is in progress"), and
+# two runs in the same directory overwrite each other's files. So before it changes anything, a
+# run takes a lock for each cluster it works on (by the API server URL in the kubeconfig) and one
+# for its directory: a symbolic link in EGS_LOCK_DIR (default ${TMPDIR:-/tmp}) whose target is the
+# PID of the run, created in one step. Runs on other clusters from other directories go ahead.
+# install-egs.sh takes the locks, and the scripts it starts share them.
+EGS_LOCK_DIR="${EGS_LOCK_DIR:-${TMPDIR:-/tmp}}"
+EGS_LOCKS_HELD=()
+
+egs_pid_running() {
+    kill -0 "$1" 2>/dev/null || [ -d "/proc/$1" ]
+}
+
+# Prints the lock key of the cluster a context points at, "cluster <API server URL>", read from
+# the kubeconfig without a request to the cluster. An empty kubeconfig or context means kubectl's
+# default. Prints nothing when the context is not there.
+egs_cluster_lock_key() {
+    local args=() server
+    if [ -n "$1" ]; then
+        args+=(--kubeconfig "$1")
+    fi
+    if [ -n "$2" ]; then
+        args+=(--context "$2")
+    fi
+    server=$(kubectl config view "${args[@]}" --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null) || true
+    if [ -n "$server" ]; then
+        echo "cluster $server"
+    fi
+}
+
+# Prints the lock file of a key.
+egs_lock_path() {
+    local name
+    name=$(printf '%s' "$1" | tr -c 'A-Za-z0-9.-' '_')
+    if [ "${#name}" -gt 120 ]; then
+        name="${name:0:100}_$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+    fi
+    echo "$EGS_LOCK_DIR/egs-$name.lock"
+}
+
+# Takes the lock of each key given ("cluster <URL>", "directory <path>", "kubeconfig <path>"), or
+# stops the run when another run holds one. A lock held by the install-egs.sh run that started
+# this script is shared with it.
+egs_lock_acquire() {
+    local key file holder taken command_line
+    while IFS= read -r key; do
+        [ -n "$key" ] || continue
+        file=$(egs_lock_path "$key")
+        holder=$(readlink "$file" 2>/dev/null || true)
+        if [ "$holder" = "$$" ] ||
+            { [ -n "$holder" ] && [ "$holder" = "${EGS_LOCK_HOLDER:-}" ] && egs_pid_running "$holder"; }; then
+            continue
+        fi
+        taken="false"
+        for _ in 1 2; do
+            if ln -s "$$" "$file" 2>/dev/null; then
+                EGS_LOCKS_HELD+=("$file")
+                taken="true"
+                break
+            fi
+            holder=$(readlink "$file" 2>/dev/null || true)
+            if [ -n "$holder" ] && egs_pid_running "$holder"; then
+                command_line=$(ps -p "$holder" -o args= 2>/dev/null | cut -c1-100) || true
+                echo "❌ Another EGS run is using $key (PID $holder${command_line:+: $command_line})."
+                case "$key" in
+                cluster*) echo "   Two runs on the same cluster break each other." ;;
+                directory*) echo "   Two runs in the same directory overwrite each other's files." ;;
+                kubeconfig*) echo "   install-egs.sh switches the current context of this kubeconfig while it runs." ;;
+                esac
+                echo "   Wait for it to finish, then run this again. If no EGS run is going on, remove the lock: rm $file"
+                exit 1
+            fi
+            # The run that took the lock ended without removing it.
+            echo "ℹ️  Removing a lock left by an earlier run (PID ${holder:-unknown}): $file"
+            rm -f "$file" 2>/dev/null || true
+        done
+        if [ "$taken" != "true" ]; then
+            echo "❌ Could not take the lock $file. If no EGS run is going on, remove it and run again."
+            exit 1
+        fi
+    done < <(printf '%s\n' "$@" | sort -u)
+    if [ -z "${EGS_LOCK_HOLDER:-}" ] || ! egs_pid_running "$EGS_LOCK_HOLDER"; then
+        export EGS_LOCK_HOLDER="$$"
+    fi
+}
+
+# shellcheck disable=SC2329 # called from the EXIT trap
+egs_lock_release() {
+    local file
+    for file in "${EGS_LOCKS_HELD[@]}"; do
+        if [ "$(readlink "$file" 2>/dev/null)" = "$$" ]; then
+            rm -f "$file" 2>/dev/null || true
+        fi
+    done
+    EGS_LOCKS_HELD=()
+}
+
 # Print introductory statement
 echo "========================================="
 echo "           EGS Installer Script          "
@@ -316,9 +419,10 @@ validate_kubecontext() {
     fi
 
     # Try to use the context to connect to the cluster
+    echo "🔌 Connecting to the cluster of context '$kubecontext' (gives up after $EGS_CONNECT_TIMEOUT if it does not answer)..." >&2
     local cluster_info
-    cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" --context "$kubecontext" 2>&1)
-    if [[ $? -ne 0 ]]; then
+    # "if !" keeps set -e from ending the run before the error is printed.
+    if ! cluster_info=$(kubectl get --raw /version --kubeconfig "$kubeconfig_path" --context "$kubecontext" --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1); then
         echo "❌ Error: Kubecontext '$kubecontext' is invalid or cannot connect to the cluster." >&2
         echo "Details: $cluster_info" >&2
         exit 1
@@ -395,8 +499,8 @@ kubeslice_pre_check() {
         echo "  context_arg=$context_arg"
         echo "-----------------------------------------"
 
-        cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" $context_arg 2>&1)
-        if [[ $? -ne 0 ]]; then
+        # "if !" keeps set -e from ending the run before the error is printed.
+        if ! cluster_info=$(kubectl get --raw /version --kubeconfig "$kubeconfig_path" $context_arg --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1); then
             echo "❌ Error: Unable to access the kubeslice-controller cluster using kubeconfig '$kubeconfig_path'."
             echo "Details: $cluster_info"
             exit 1
@@ -468,8 +572,8 @@ kubeslice_pre_check() {
         echo "  GLOBAL_KUBECONTEXT=$GLOBAL_KUBECONTEXT"
         echo "-----------------------------------------"
 
-        cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" $context_arg 2>&1)
-        if [[ $? -ne 0 ]]; then
+        # "if !" keeps set -e from ending the run before the error is printed.
+        if ! cluster_info=$(kubectl get --raw /version --kubeconfig "$kubeconfig_path" $context_arg --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1); then
             echo "❌ Error: Unable to access the kubeslice-ui cluster using kubeconfig '$kubeconfig_path'."
             echo "Details: $cluster_info"
             exit 1
@@ -560,8 +664,8 @@ kubeslice_pre_check() {
             echo "  password=$password"
             echo "-----------------------------------------"
 
-            cluster_info=$(kubectl cluster-info --kubeconfig "$kubeconfig_path" $context_arg 2>&1)
-            if [[ $? -ne 0 ]]; then
+            # "if !" keeps set -e from ending the run before the error is printed.
+            if ! cluster_info=$(kubectl get --raw /version --kubeconfig "$kubeconfig_path" $context_arg --request-timeout="$EGS_CONNECT_TIMEOUT" 2>&1); then
                 echo "❌ Error: Unable to access the worker cluster '$worker_name' using kubeconfig '$kubeconfig_path'."
                 echo "Details: $cluster_info"
                 exit 1
@@ -3078,7 +3182,9 @@ merge_inline_values() {
 # Workload endpoints, service profiles and AI gateways need three values that depend on the
 # clusters: the endpoint domain of every worker, the URL of the inference auth server, and the
 # endpoint domain the api-gw composes AI gateway URLs with. On OpenShift they are read from the
-# clusters, so the config can be left as shipped. A value set in the config is never changed.
+# clusters, so the config can be left as shipped. With kubeslice_controller_egs.inference_auth_ingress
+# the auth URL comes from its host, on any cluster. A value set in the config is never changed. A
+# value still missing stops the run in the preflight checks (unless --skip-endpoint-check).
 # See docs/Workload-Endpoints-and-Service-Profiles.md.
 
 ENDPOINT_CA_CONFIGMAP="egs-endpoint-ca"
@@ -3091,6 +3197,52 @@ endpoint_setting_unset() {
     "" | null | *example.com*) return 0 ;;
     esac
     return 1
+}
+
+# Whether clusters answer: one request each (GET /version, which needs no API discovery) that gives up
+# after EGS_CONNECT_TIMEOUT. clusters_probe asks the clusters given (as kubeconfig EGS_FS context) all at
+# the same time, so the ones that do not answer cost EGS_CONNECT_TIMEOUT once in all, not once each.
+# Each answer is kept for the rest of the run in CLUSTER_ACCESS_ERROR: empty when the cluster answers,
+# otherwise the last line kubectl printed. An account that may not read /version is told "Forbidden":
+# the cluster answered. Call clusters_probe and cluster_reachable as commands (as in "if
+# cluster_reachable ...; then"), not inside $(...): the answers are kept in this shell only.
+declare -A CLUSTER_ACCESS_ERROR=()
+clusters_probe() {
+    local pair i rc message
+    local -a todo=()
+    for pair in "$@"; do
+        if [ -z "${CLUSTER_ACCESS_ERROR[$pair]+set}" ]; then
+            CLUSTER_ACCESS_ERROR[$pair]="no answer"
+            todo+=("$pair")
+        fi
+    done
+    if [ "${#todo[@]}" -eq 0 ]; then
+        return 0
+    fi
+    while read -r i rc message; do
+        if [ "$rc" = "0" ]; then
+            CLUSTER_ACCESS_ERROR[${todo[$i]}]=""
+        else
+            CLUSTER_ACCESS_ERROR[${todo[$i]}]="${message:-no answer}"
+        fi
+    done < <(
+        for i in "${!todo[@]}"; do
+            (
+                rc=0
+                message=$(kubectl --kubeconfig "${todo[$i]%%"$EGS_FS"*}" --context "${todo[$i]#*"$EGS_FS"}" \
+                    --request-timeout="$EGS_CONNECT_TIMEOUT" get --raw /version 2>&1 >/dev/null) || rc=$?
+                if [[ "$message" == *"(Forbidden)"* ]]; then
+                    rc=0
+                fi
+                printf '%s %s %s\n' "$i" "$rc" "$(printf '%s\n' "$message" | grep -v '^[[:space:]]*$' | tail -n 1)"
+            ) &
+        done
+        wait
+    )
+}
+cluster_reachable() {
+    clusters_probe "$1$EGS_FS$2"
+    [ -z "${CLUSTER_ACCESS_ERROR[$1$EGS_FS$2]}" ]
 }
 
 # Prints the OpenShift apps domain of a cluster (apps.<cluster>.<base domain>). Prints nothing on
@@ -3148,12 +3300,24 @@ derive_workload_endpoint_settings() {
 
     # Controller cluster: its apps domain and the route to the inference auth server.
     local ctrl_kubeconfig="" ctrl_context="" ctrl_apps_domain="" auth_url="" auth_route_found="false"
-    read -r ctrl_kubeconfig ctrl_context < <(kubeaccess_precheck "workload endpoint settings" \
-        "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
-        "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT" false 2>/dev/null) || true
-    if [ -n "$ctrl_kubeconfig" ] && [ -n "$ctrl_context" ]; then
+    # The installer creates an Ingress for the auth server when the config asks for one: its host
+    # gives the URL, on any cluster.
+    if auth_ingress_enabled "$yaml_file"; then
+        local auth_ingress_host
+        auth_ingress_host=$(auth_ingress_setting host "$yaml_file")
+        if ! endpoint_setting_unset "$auth_ingress_host" && valid_host_name "$auth_ingress_host"; then
+            auth_url="https://$auth_ingress_host/validate"
+            auth_route_found="true"
+        fi
+    fi
+    resolve_cluster "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT"
+    ctrl_kubeconfig=$RESOLVED_KUBECONFIG
+    ctrl_context=$RESOLVED_CONTEXT
+    if [ -n "$ctrl_kubeconfig" ] && [ -n "$ctrl_context" ] && ! cluster_reachable "$ctrl_kubeconfig" "$ctrl_context"; then
+        echo "⚠️  Controller cluster (context $ctrl_context): no access, nothing read from it: ${CLUSTER_ACCESS_ERROR[$ctrl_kubeconfig$EGS_FS$ctrl_context]}"
+    elif [ -n "$ctrl_kubeconfig" ] && [ -n "$ctrl_context" ]; then
         ctrl_apps_domain=$(openshift_apps_domain "$ctrl_kubeconfig" "$ctrl_context")
-        if [ -n "$ctrl_apps_domain" ]; then
+        if [ -n "$ctrl_apps_domain" ] && [ -z "$auth_url" ]; then
             auth_url=$(inference_auth_route_url "$ctrl_kubeconfig" "$ctrl_context" "$controller_namespace")
             if [ -n "$auth_url" ]; then
                 auth_route_found="true"
@@ -3183,10 +3347,12 @@ derive_workload_endpoint_settings() {
         kubecontext=$(yq e ".kubeslice_worker_egs[$i].kubecontext" "$yaml_file")
 
         local worker_kubeconfig="" worker_context="" apps_domain="" route_domain=""
-        read -r worker_kubeconfig worker_context < <(kubeaccess_precheck "workload endpoint settings: $name" \
-            "$use_global" "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" \
-            "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
-        if [ -n "$worker_kubeconfig" ] && [ -n "$worker_context" ]; then
+        resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+        worker_kubeconfig=$RESOLVED_KUBECONFIG
+        worker_context=$RESOLVED_CONTEXT
+        if [ -n "$worker_kubeconfig" ] && [ -n "$worker_context" ] && ! cluster_reachable "$worker_kubeconfig" "$worker_context"; then
+            echo "⚠️  $name (context $worker_context): no access, nothing read from the cluster: ${CLUSTER_ACCESS_ERROR[$worker_kubeconfig$EGS_FS$worker_context]}"
+        elif [ -n "$worker_kubeconfig" ] && [ -n "$worker_context" ]; then
             apps_domain=$(openshift_apps_domain "$worker_kubeconfig" "$worker_context")
             if [ -n "$apps_domain" ]; then
                 route_domain=$(wildcard_route_domain "$worker_kubeconfig" "$worker_context")
@@ -3268,7 +3434,7 @@ derive_workload_endpoint_settings() {
     fi
 
     # Private CA of the endpoint certificates: used when the ConfigMap the guide names is there.
-    if [ -n "$ctrl_kubeconfig" ] && [ -n "$ctrl_context" ]; then
+    if [ -n "$ctrl_kubeconfig" ] && [ -n "$ctrl_context" ] && cluster_reachable "$ctrl_kubeconfig" "$ctrl_context"; then
         local ca_keys ca_key=""
         ca_keys=$(kubectl --kubeconfig "$ctrl_kubeconfig" --context "$ctrl_context" --request-timeout=20s \
             -n "$controller_namespace" get configmap "$ENDPOINT_CA_CONFIGMAP" \
@@ -3297,7 +3463,8 @@ derive_workload_endpoint_settings() {
     KUBESLICE_CONTROLLER_INLINE_VALUES=$(yq e '.kubeslice_controller_egs.inline_values // {}' "$yaml_file")
     KUBESLICE_UI_INLINE_VALUES=$(yq e '.kubeslice_ui_egs.inline_values // {}' "$yaml_file")
 
-    if [ "${#not_set[@]}" -gt 0 ]; then
+    # Without --skip-endpoint-check the preflight checks report these and stop the run.
+    if [ "${#not_set[@]}" -gt 0 ] && [ "$SKIP_ENDPOINT_CHECK" = "true" ]; then
         local item list=""
         for item in "${not_set[@]}"; do
             list="${list:+$list, }$item"
@@ -3321,6 +3488,531 @@ print_endpoint_setup_notes() {
     done
 }
 
+# ── Ingress for the inference auth server (optional) ────────────────────────────────────────
+# kubeslice_controller_egs.inference_auth_ingress in the config: an Ingress on the controller
+# cluster that gives the inference auth server a host name the worker clusters can reach, for
+# clusters without OpenShift routes. When it is enabled, the workers' aiops.predictorAuthUrl is
+# https://<host>/validate unless set in the config.
+INFERENCE_AUTH_INGRESS_NAME="egs-inference-auth"
+
+# Prints one setting of kubeslice_controller_egs.inference_auth_ingress, or nothing.
+auth_ingress_setting() {
+    local value
+    value=$(yq e ".kubeslice_controller_egs.inference_auth_ingress.$1 // \"\"" "$2")
+    if [ "$value" = "null" ]; then
+        value=""
+    fi
+    echo "$value"
+}
+
+auth_ingress_enabled() {
+    [ "$(auth_ingress_setting enabled "$1")" = "true" ]
+}
+
+auth_ingress_class() {
+    local class
+    class=$(auth_ingress_setting ingress_class "$1")
+    echo "${class:-nginx}"
+}
+
+# A host name as an Ingress takes it: lower case, at least one dot.
+valid_host_name() {
+    [[ "$1" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$ ]]
+}
+
+# The name of an IngressClass or a Secret.
+valid_object_name() {
+    [[ "$1" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]]
+}
+
+# Creates or updates the Ingress. Called after the controller is installed: its namespace and the
+# auth server Service exist by then. A failure is reported in the summary and does not stop the run.
+# It routes /validate only (pathType Exact): the workers call nothing else on the auth server, so
+# nothing else of it is exposed.
+apply_inference_auth_ingress() {
+    local yaml_file=$1
+    local namespace="$KUBESLICE_CONTROLLER_NAMESPACE" host class tls annotations
+    host=$(auth_ingress_setting host "$yaml_file")
+    class=$(auth_ingress_class "$yaml_file")
+    tls=$(auth_ingress_setting tls_secret "$yaml_file")
+    annotations=$(yq e '.kubeslice_controller_egs.inference_auth_ingress.annotations // {}' "$yaml_file")
+
+    echo "-----------------------------------------"
+    echo "🔧 Inference auth server: Ingress $INFERENCE_AUTH_INGRESS_NAME for https://$host/validate"
+    local kubeconfig="" context=""
+    resolve_cluster "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT"
+    kubeconfig=$RESOLVED_KUBECONFIG
+    context=$RESOLVED_CONTEXT
+    if [ -z "$kubeconfig" ] || [ -z "$context" ]; then
+        ENDPOINT_SETUP_NOTES+=("The Ingress for the inference auth server was not created: the kubeconfig or context of the controller cluster in the config does not work.")
+        print_endpoint_setup_notes
+        return 0
+    fi
+    if ! kubectl --kubeconfig "$kubeconfig" --context "$context" --request-timeout="$EGS_CONNECT_TIMEOUT" \
+        get namespace "$namespace" >/dev/null 2>&1; then
+        ENDPOINT_SETUP_NOTES+=("The Ingress for the inference auth server was not created: namespace $namespace does not exist on the controller cluster yet. Run the installer again once the controller is installed.")
+        echo "⚠️  Namespace $namespace does not exist on the controller cluster yet: Ingress not created."
+        return 0
+    fi
+
+    local manifest
+    manifest=$(NAME="$INFERENCE_AUTH_INGRESS_NAME" NS="$namespace" HOST="$host" CLASS="$class" \
+        SVC="$INFERENCE_AUTH_SERVICE" ANNOTATIONS="$annotations" yq e -n '
+        .apiVersion = "networking.k8s.io/v1" |
+        .kind = "Ingress" |
+        .metadata.name = strenv(NAME) |
+        .metadata.namespace = strenv(NS) |
+        .metadata.labels."app.kubernetes.io/managed-by" = "egs-installer" |
+        .metadata.annotations = (strenv(ANNOTATIONS) | from_yaml) |
+        .metadata.annotations |= with_entries(.value |= tostring) |
+        .spec.ingressClassName = strenv(CLASS) |
+        .spec.rules = [{"host": strenv(HOST), "http": {"paths": [{"path": "/validate", "pathType": "Exact",
+            "backend": {"service": {"name": strenv(SVC), "port": {"name": "http"}}}}]}}]')
+    if [ -n "$tls" ]; then
+        manifest=$(echo "$manifest" | HOST="$host" TLS="$tls" yq e '.spec.tls = [{"hosts": [strenv(HOST)], "secretName": strenv(TLS)}]' -)
+    fi
+    if echo "$manifest" | kubectl --kubeconfig "$kubeconfig" --context "$context" \
+        --request-timeout="$EGS_CONNECT_TIMEOUT" apply -f -; then
+        echo "✔️ Inference auth server: https://$host/validate through ingress class $class${tls:+, certificate from secret $tls}"
+        echo "ℹ️  $host must resolve to this cluster's ingress controller from every worker cluster (a DNS record, or external-dns)."
+    else
+        ENDPOINT_SETUP_NOTES+=("The Ingress for the inference auth server could not be created (see the kubectl error above). Workload endpoints reject every API key until https://$host/validate answers.")
+        print_endpoint_setup_notes
+    fi
+    echo "-----------------------------------------"
+}
+
+# ── Preflight ────────────────────────────────────────────────────────────────────────────────
+# Runs before anything is installed, and stops the run when something the install needs is
+# missing:
+#   - an answer from each cluster this run works on (one request each, see cluster_reachable).
+#     The other checks skip a cluster that does not answer.
+#   - the license, when this run installs the controller, creates projects or registers clusters.
+#     Without it the controller and UI install, then project creation fails ("Invalid License").
+#   - the workload endpoint settings, which the installer can read from the clusters only on
+#     OpenShift. Without them endpoints get a domain that does not resolve, and API key checks go
+#     to a host that does not exist.
+#   - the ingress class the endpoints are served with, on every worker cluster, and on the
+#     controller cluster for the auth server Ingress when the config asks for one. Also that no
+#     other Ingress there has rules for the auth server's host.
+# --skip-license-check and --skip-endpoint-check turn the last two off. Cluster access has no
+# skip option: a run cannot work on a cluster that does not answer.
+EGS_LICENSE_SECRET="egs-license-file"
+ENDPOINT_INGRESS_CLASS="nginx"
+PREFLIGHT_FAILURES=()
+PREFLIGHT_ACCESS_FAILED="false"
+PREFLIGHT_LICENSE_FAILED="false"
+PREFLIGHT_ENDPOINT_FAILED="false"
+
+# preflight_fail <access|license|endpoint> <message>
+preflight_fail() {
+    PREFLIGHT_FAILURES+=("$2")
+    case "$1" in
+    access) PREFLIGHT_ACCESS_FAILED="true" ;;
+    license) PREFLIGHT_LICENSE_FAILED="true" ;;
+    *) PREFLIGHT_ENDPOINT_FAILED="true" ;;
+    esac
+}
+
+# Every cluster this run works on must answer, or the run stops here and not partway through:
+# the controller cluster when this run installs the controller, creates projects, registers
+# clusters, prepares worker values or creates the auth server Ingress; the UI cluster when it
+# installs the UI; each worker cluster it installs. One line per cluster, naming what it is for.
+preflight_clusters() {
+    local yaml_file=$1 name use_global kubeconfig kubecontext skip component key index=0
+    local -a components=() order=()
+    local -A used_for=()
+    if { [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$SKIP_CONTROLLER_INSTALL" != "true" ] &&
+        [ "$KUBESLICE_CONTROLLER_SKIP_INSTALLATION" != "true" ]; } ||
+        { [ "$ENABLE_PROJECT_CREATION" = "true" ] && [ "$SKIP_PROJECT_CREATION" != "true" ]; } ||
+        { [ "$ENABLE_CLUSTER_REGISTRATION" = "true" ] && [ "$SKIP_CLUSTER_REGISTRATION" != "true" ]; } ||
+        { [ "$ENABLE_PREPARE_WORKER_VALUES_FILE" = "true" ] && [ "$SKIP_PREPARE_WORKER_VALUES" != "true" ]; } ||
+        auth_ingress_enabled "$yaml_file"; then
+        components+=("controller$EGS_FS$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG$EGS_FS$KUBESLICE_CONTROLLER_KUBECONFIG$EGS_FS$KUBESLICE_CONTROLLER_KUBECONTEXT")
+    fi
+    if [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$SKIP_UI_INSTALL" != "true" ] &&
+        [ "$KUBESLICE_UI_SKIP_INSTALLATION" != "true" ]; then
+        components+=("UI$EGS_FS$KUBESLICE_UI_USE_GLOBAL_KUBECONFIG$EGS_FS$KUBESLICE_UI_KUBECONFIG$EGS_FS$KUBESLICE_UI_KUBECONTEXT")
+    fi
+    if [ "$ENABLE_INSTALL_WORKER" = "true" ] && [ "$SKIP_WORKER_INSTALL" != "true" ]; then
+        while IFS=$EGS_FS read -r _ name use_global kubeconfig kubecontext skip; do
+            index=$((index + 1))
+            if [ "$skip" != "true" ]; then
+                components+=("${name:-kubeslice_worker_egs[$((index - 1))]}$EGS_FS$use_global$EGS_FS$kubeconfig$EGS_FS$kubecontext")
+            fi
+        done < <(config_cluster_entries "$yaml_file" kubeslice_worker_egs)
+    fi
+
+    for component in "${components[@]}"; do
+        IFS=$EGS_FS read -r name use_global kubeconfig kubecontext <<<"$component"
+        resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+        if [ -z "$RESOLVED_KUBECONFIG" ] || [ -z "$RESOLVED_CONTEXT" ]; then
+            preflight_fail access "$name: the kubeconfig or context set for it in the config does not work (the context must be in the kubeconfig file)."
+            continue
+        fi
+        key="$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT"
+        if [ -z "${used_for[$key]+set}" ]; then
+            order+=("$key")
+        fi
+        used_for[$key]="${used_for[$key]:+${used_for[$key]}, }$name"
+    done
+
+    clusters_probe "${order[@]}"
+    for key in "${order[@]}"; do
+        if [ -z "${CLUSTER_ACCESS_ERROR[$key]}" ]; then
+            echo "✔️ Cluster of context ${key#*"$EGS_FS"} answers (${used_for[$key]})"
+        else
+            preflight_fail access "No access to the cluster of context ${key#*"$EGS_FS"} ($(get_api_server_url "${key%%"$EGS_FS"*}" "${key#*"$EGS_FS"}" 2>/dev/null)), used for ${used_for[$key]}: ${CLUSTER_ACCESS_ERROR[$key]}"
+        fi
+    done
+}
+
+# Asks, all at the same time, every cluster that the workload endpoint settings and the preflight
+# checks read (see clusters_probe): the controller cluster, the UI cluster when this run installs the
+# UI, and each worker cluster. The lookups that follow use the answers.
+preflight_probe_clusters() {
+    local yaml_file=$1 use_global kubeconfig kubecontext skip
+    local -a pairs=()
+    resolve_cluster "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" \
+        "$KUBESLICE_CONTROLLER_KUBECONTEXT"
+    if [ -n "$RESOLVED_KUBECONFIG" ]; then
+        pairs+=("$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT")
+    fi
+    if [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$SKIP_UI_INSTALL" != "true" ] &&
+        [ "$KUBESLICE_UI_SKIP_INSTALLATION" != "true" ]; then
+        resolve_cluster "$KUBESLICE_UI_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_UI_KUBECONFIG" "$KUBESLICE_UI_KUBECONTEXT"
+        if [ -n "$RESOLVED_KUBECONFIG" ]; then
+            pairs+=("$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT")
+        fi
+    fi
+    while IFS=$EGS_FS read -r _ _ use_global kubeconfig kubecontext skip; do
+        if [ "$skip" = "true" ]; then
+            continue
+        fi
+        resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+        if [ -n "$RESOLVED_KUBECONFIG" ]; then
+            pairs+=("$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT")
+        fi
+    done < <(config_cluster_entries "$yaml_file" kubeslice_worker_egs)
+    clusters_probe "${pairs[@]}"
+}
+
+# Prints "found", "missing" or the error, for an IngressClass on a cluster.
+ingress_class_state() {
+    local out
+    if out=$(kubectl --kubeconfig "$1" --context "$2" --request-timeout="$EGS_CONNECT_TIMEOUT" \
+        get ingressclass "$3" -o name 2>&1); then
+        echo "found"
+    elif echo "$out" | grep -q 'NotFound'; then
+        echo "missing"
+    else
+        echo "$out" | tail -n 1
+    fi
+}
+
+# Prints namespace/name and paths of each Ingress on a cluster, other than the installer's own,
+# with rules for this host; or "error: <kubectl error>" when Ingresses cannot be listed.
+auth_host_ingresses() {
+    local out err_file err
+    err_file=$(mktemp)
+    # stderr apart from the JSON: kubectl and credential plugins can print warnings there.
+    if ! out=$(kubectl --kubeconfig "$1" --context "$2" --request-timeout="$EGS_CONNECT_TIMEOUT" \
+        get ingress -A -o json 2>"$err_file"); then
+        err=$(grep -v '^[[:space:]]*$' "$err_file" | tail -n 1)
+        rm -f "$err_file"
+        echo "error: ${err:-kubectl get ingress failed}"
+        return 0
+    fi
+    rm -f "$err_file"
+    printf '%s\n' "$out" | jq -r --arg host "$3" --arg own "$KUBESLICE_CONTROLLER_NAMESPACE/$INFERENCE_AUTH_INGRESS_NAME" '
+        .items[]
+        | select((.metadata.namespace + "/" + .metadata.name) != $own)
+        | [.spec.rules[]? | select(.host == $host)] as $rules
+        | select($rules | length > 0)
+        | [$rules[].http.paths[]? | (.path // "/")] as $paths
+        | "\(.metadata.namespace)/\(.metadata.name) (\(if ($paths | length) == 0 then "no paths" else "paths: " + ($paths | unique | join(", ")) end))"' ||
+        echo "error: the list of Ingresses could not be read"
+}
+
+preflight_license() {
+    local needed="false"
+    if [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$KUBESLICE_CONTROLLER_SKIP_INSTALLATION" != "true" ] &&
+        [ "$SKIP_CONTROLLER_INSTALL" != "true" ]; then
+        needed="true"
+    fi
+    if [ "$ENABLE_PROJECT_CREATION" = "true" ] && [ "$SKIP_PROJECT_CREATION" != "true" ]; then
+        needed="true"
+    fi
+    if [ "$ENABLE_CLUSTER_REGISTRATION" = "true" ] && [ "$SKIP_CLUSTER_REGISTRATION" != "true" ]; then
+        needed="true"
+    fi
+    if [ "$needed" != "true" ]; then
+        return 0
+    fi
+    if [ "$SKIP_LICENSE_CHECK" = "true" ]; then
+        echo "⏭️  License: not checked (--skip-license-check)"
+        return 0
+    fi
+
+    local namespace="$KUBESLICE_CONTROLLER_NAMESPACE" kubeconfig="" context="" out expiration
+    resolve_cluster "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT"
+    kubeconfig=$RESOLVED_KUBECONFIG
+    context=$RESOLVED_CONTEXT
+    if [ -z "$kubeconfig" ] || [ -z "$context" ] || ! cluster_reachable "$kubeconfig" "$context"; then
+        return 0 # reported by the cluster access check
+    fi
+    local kc="kubectl --kubeconfig $kubeconfig --context $context"
+    if out=$(kubectl --kubeconfig "$kubeconfig" --context "$context" --request-timeout="$EGS_CONNECT_TIMEOUT" \
+        -n "$namespace" get secret "$EGS_LICENSE_SECRET" -o jsonpath='{.data.license-expiration}' 2>&1); then
+        echo "✔️ License: secret $EGS_LICENSE_SECRET found in namespace $namespace"
+        expiration=$(printf '%s' "$out" | base64 --decode 2>/dev/null || true)
+        if [[ "$expiration" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2} ]] &&
+            [[ "${expiration:0:19}" < "$(date -u +%Y-%m-%dT%H:%M:%S)" ]]; then
+            echo "⚠️  License: expired on $expiration. If the controller refuses it, request a new license (docs/EGS-License-Setup.md)."
+        fi
+    elif echo "$out" | grep -q 'NotFound'; then
+        local fingerprint
+        fingerprint=$(kubectl --kubeconfig "$kubeconfig" --context "$context" --request-timeout="$EGS_CONNECT_TIMEOUT" \
+            get namespace kube-system -o jsonpath='{.metadata.creationTimestamp}{.metadata.uid}' 2>/dev/null || true)
+        preflight_fail license "License: no secret $EGS_LICENSE_SECRET in namespace $namespace on the controller cluster (context $context). Without it the controller and UI install, then project creation fails with \"Invalid License\".
+      1. The fingerprint of this cluster is ${fingerprint:-(not readable)}. Get it with:
+         $kc get namespace kube-system -o=jsonpath='{.metadata.creationTimestamp}{.metadata.uid}{\"\\n\"}'
+      2. Request a license for it at https://avesha.io/egs-registration (docs/EGS-License-Setup.md).
+      3. Apply it: $kc create namespace $namespace
+                   $kc apply -f egs-license.yaml -n $namespace"
+    else
+        preflight_fail license "License: cannot read secret $EGS_LICENSE_SECRET in namespace $namespace on the controller cluster (context $context): $(echo "$out" | tail -n 1)"
+    fi
+}
+
+preflight_endpoints() {
+    local yaml_file=$1
+    if [ "$SKIP_ENDPOINT_CHECK" = "true" ]; then
+        echo "⏭️  Workload endpoint settings and ingress class: not checked (--skip-endpoint-check)"
+        return 0
+    fi
+    local unset_text="empty or still the example.com placeholder, and the installer reads it from the clusters only on OpenShift"
+    local value
+
+    # Workers this run installs.
+    local worker_domain_failures=0
+    if [ "$ENABLE_INSTALL_WORKER" = "true" ] && [ "$SKIP_WORKER_INSTALL" != "true" ]; then
+        local worker_count i
+        worker_count=$(yq e '.kubeslice_worker_egs | length' "$yaml_file")
+        for ((i = 0; i < worker_count; i++)); do
+            local name use_global kubeconfig kubecontext
+            name=$(yq e ".kubeslice_worker_egs[$i].name" "$yaml_file")
+            if [ "$(yq e ".kubeslice_worker_egs[$i].skip_installation" "$yaml_file")" = "true" ]; then
+                continue
+            fi
+            value=$(yq e ".kubeslice_worker_egs[$i].inline_values.aiops.predictorIngressDomain // \"\"" "$yaml_file")
+            if endpoint_setting_unset "$value"; then
+                worker_domain_failures=$((worker_domain_failures + 1))
+                preflight_fail endpoint "$name: aiops.predictorIngressDomain is $unset_text. Set it to the endpoint domain of this cluster: *.<domain> must resolve to its ingress-nginx, with a certificate for it."
+            fi
+            value=$(yq e ".kubeslice_worker_egs[$i].inline_values.aiops.predictorAuthUrl // \"\"" "$yaml_file")
+            if endpoint_setting_unset "$value"; then
+                preflight_fail endpoint "$name: aiops.predictorAuthUrl is $unset_text. Set it to https://<auth-host>/validate, the inference auth server on the controller cluster, or enable kubeslice_controller_egs.inference_auth_ingress to have the installer expose it."
+            fi
+
+            use_global=$(yq e ".kubeslice_worker_egs[$i].use_global_kubeconfig" "$yaml_file")
+            if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
+                use_global="true"
+            fi
+            kubeconfig=$(yq e ".kubeslice_worker_egs[$i].kubeconfig" "$yaml_file")
+            kubecontext=$(yq e ".kubeslice_worker_egs[$i].kubecontext" "$yaml_file")
+            local worker_kubeconfig="" worker_context="" state
+            resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+            worker_kubeconfig=$RESOLVED_KUBECONFIG
+            worker_context=$RESOLVED_CONTEXT
+            if [ -z "$worker_kubeconfig" ] || [ -z "$worker_context" ] ||
+                ! cluster_reachable "$worker_kubeconfig" "$worker_context"; then
+                continue # reported by the cluster access check
+            fi
+            state=$(ingress_class_state "$worker_kubeconfig" "$worker_context" "$ENDPOINT_INGRESS_CLASS")
+            case "$state" in
+            found)
+                echo "✔️ $name: IngressClass $ENDPOINT_INGRESS_CLASS found"
+                ;;
+            missing)
+                if [ "$(yq e ".kubeslice_worker_egs[$i].inline_values.\"ingress-nginx\".enabled // false" "$yaml_file")" = "true" ]; then
+                    echo "ℹ️  $name: IngressClass $ENDPOINT_INGRESS_CLASS not there yet; the worker chart installs it (ingress-nginx.enabled: true)"
+                else
+                    preflight_fail endpoint "$name: no IngressClass \"$ENDPOINT_INGRESS_CLASS\" on this cluster. Workload endpoints are served by ingress-nginx with this class: install it (docs/Workload-Endpoints-and-Service-Profiles.md, step 1), or set ingress-nginx.enabled: true in this worker's inline_values to install the one bundled with the worker chart."
+                fi
+                ;;
+            *)
+                preflight_fail endpoint "$name: cannot check IngressClass $ENDPOINT_INGRESS_CLASS: $state"
+                ;;
+            esac
+        done
+    fi
+
+    # The api-gw composes AI gateway URLs with an endpoint domain. The installer takes it from the
+    # workers, so it is missing on its own only when no worker in the config has a domain.
+    if [ "$ENABLE_INSTALL_UI" = "true" ] && [ "$KUBESLICE_UI_SKIP_INSTALLATION" != "true" ] &&
+        [ "$SKIP_UI_INSTALL" != "true" ] && [ "$worker_domain_failures" -eq 0 ] &&
+        [ "$(yq e '.kubeslice_ui_egs | type' "$yaml_file")" = "!!map" ]; then
+        value=$(yq e '.kubeslice_ui_egs.inline_values.kubeslice.apigw.workloadEndpointDomain // ""' "$yaml_file")
+        if endpoint_setting_unset "$value"; then
+            preflight_fail endpoint "api-gw: kubeslice_ui_egs.inline_values.kubeslice.apigw.workloadEndpointDomain is empty or still the example.com placeholder, and no worker in the config has a domain to take it from. Set it to the endpoint domain of the worker cluster the AI gateways run on."
+        fi
+    fi
+
+    # The Ingress for the inference auth server, when the config asks for one.
+    if auth_ingress_enabled "$yaml_file"; then
+        local host class tls
+        host=$(auth_ingress_setting host "$yaml_file")
+        class=$(auth_ingress_class "$yaml_file")
+        tls=$(auth_ingress_setting tls_secret "$yaml_file")
+        if endpoint_setting_unset "$host" || ! valid_host_name "$host"; then
+            preflight_fail endpoint "kubeslice_controller_egs.inference_auth_ingress.host is \"$host\": set it to the host name the worker clusters reach the inference auth server at, in lower case (for example egs-auth.inference.yourdomain.com)."
+        fi
+        if ! valid_object_name "$class"; then
+            preflight_fail endpoint "kubeslice_controller_egs.inference_auth_ingress.ingress_class is not a valid name: \"$class\"."
+        fi
+        if [ -n "$tls" ] && ! valid_object_name "$tls"; then
+            preflight_fail endpoint "kubeslice_controller_egs.inference_auth_ingress.tls_secret is not a valid name: \"$tls\"."
+        fi
+        local ctrl_kubeconfig="" ctrl_context="" state others other
+        resolve_cluster "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT"
+        ctrl_kubeconfig=$RESOLVED_KUBECONFIG
+        ctrl_context=$RESOLVED_CONTEXT
+        if [ -z "$ctrl_kubeconfig" ] || [ -z "$ctrl_context" ] || ! cluster_reachable "$ctrl_kubeconfig" "$ctrl_context"; then
+            return 0 # reported by the cluster access check
+        fi
+        # One Ingress per auth host: ingress-nginx refuses a second Ingress with the same host and
+        # path, and one left in place keeps serving what it routes (all of the auth server, for "/").
+        if ! endpoint_setting_unset "$host" && valid_host_name "$host"; then
+            others=$(auth_host_ingresses "$ctrl_kubeconfig" "$ctrl_context" "$host")
+            if [[ "$others" == error:* ]]; then
+                echo "ℹ️  Controller cluster: other Ingresses for $host not checked, cannot list Ingresses (${others#error: })"
+            elif [ -n "$others" ]; then
+                while IFS= read -r other; do
+                    preflight_fail endpoint "Controller cluster: Ingress $other also has rules for $host. With inference_auth_ingress enabled the installer creates $KUBESLICE_CONTROLLER_NAMESPACE/$INFERENCE_AUTH_INGRESS_NAME for this host (path /validate only): delete ${other%% *} first, or keep it and set inference_auth_ingress.enabled: false (aiops.predictorAuthUrl must then be set for each worker)."
+                done <<<"$others"
+            fi
+        fi
+        if valid_object_name "$class"; then
+            state=$(ingress_class_state "$ctrl_kubeconfig" "$ctrl_context" "$class")
+            case "$state" in
+            found)
+                echo "✔️ Controller cluster: IngressClass $class found (inference auth server Ingress)"
+                ;;
+            missing)
+                preflight_fail endpoint "Controller cluster: no IngressClass \"$class\" for the inference auth server Ingress. Install an ingress controller with this class, or set kubeslice_controller_egs.inference_auth_ingress.ingress_class to the class of the one there."
+                ;;
+            *)
+                preflight_fail endpoint "Controller cluster: cannot check IngressClass $class: $state"
+                ;;
+            esac
+        fi
+    fi
+}
+
+run_preflight_checks() {
+    local yaml_file=$1
+    echo "🔎 Preflight checks: cluster access, license, workload endpoint settings, ingress class"
+    PREFLIGHT_FAILURES=()
+    preflight_clusters "$yaml_file"
+    preflight_license
+    preflight_endpoints "$yaml_file"
+    if [ "${#PREFLIGHT_FAILURES[@]}" -gt 0 ]; then
+        echo "❌ Preflight checks failed, so nothing was installed by this run:"
+        local failure
+        for failure in "${PREFLIGHT_FAILURES[@]}"; do
+            echo "  - $failure"
+        done
+        echo "  Fix these in $(basename "$yaml_file") or on the clusters, then run again."
+        if [ "$PREFLIGHT_ACCESS_FAILED" = "true" ]; then
+            echo "  Cluster access: check the kubeconfig and context set for these clusters, and that this"
+            echo "  machine reaches their API servers. For a slow link, set EGS_CONNECT_TIMEOUT (for example 30s)."
+        fi
+        if [ "$PREFLIGHT_ENDPOINT_FAILED" = "true" ]; then
+            echo "  Endpoint settings: docs/Workload-Endpoints-and-Service-Profiles.md. To install without"
+            echo "  workload endpoints (they do not work until these are set), add --skip-endpoint-check."
+        fi
+        if [ "$PREFLIGHT_LICENSE_FAILED" = "true" ]; then
+            echo "  License: docs/EGS-License-Setup.md. To skip this check, add --skip-license-check."
+        fi
+        echo "-----------------------------------------"
+        exit 1
+    fi
+    echo "✔️ Preflight checks passed"
+    echo "-----------------------------------------"
+}
+
+# Separates the fields of the records below (config entries, kubeconfig and context pairs): a control
+# character, so no value in the config (a name, a kubeconfig path, a context) can contain it.
+EGS_FS=$'\x1f'
+
+# One line per entry of the config sections named, all read with a single yq call, the fields
+# separated by EGS_FS: section, name, use_global_kubeconfig, kubeconfig, kubecontext, skip_installation.
+# A section that is a map (kubeslice_controller_egs, kubeslice_ui_egs) is one entry. A field that is
+# not set gives an empty value; a section that is missing or empty gives no line.
+config_cluster_entries() {
+    local yaml_file=$1 section fields expr=""
+    shift
+    for section in "$@"; do
+        fields="[\"$section\", (.name // .appname // \"\"), .use_global_kubeconfig, (.kubeconfig // \"\"), (.kubecontext // \"\"), .skip_installation] | join(strenv(EGS_FS))"
+        expr+="${expr:+, }(.$section | select(tag == \"!!seq\") | .[] | $fields), (.$section | select(tag == \"!!map\") | $fields)"
+    done
+    EGS_FS="$EGS_FS" yq e "$expr" "$yaml_file" | grep -v '^[[:space:]]*$' || true
+}
+
+# The kubeconfig and context that kubeaccess_precheck picks for a component, worked out once per
+# (use_global_kubeconfig, kubeconfig, kubecontext) and kept for the run. Sets RESOLVED_KUBECONFIG and
+# RESOLVED_CONTEXT, both empty when the kubeconfig or context set in the config does not work. Call
+# it as a command, not inside $(...), so that the answer is kept in this shell.
+declare -A EGS_RESOLVED=()
+resolve_cluster() {
+    local use_global=$1 kubeconfig=$2 kubecontext=$3 key resolved_kubeconfig="" resolved_context=""
+    if [ -z "$use_global" ] || [ "$use_global" = "null" ]; then
+        use_global="true"
+    fi
+    if [ "$kubeconfig" = "null" ]; then
+        kubeconfig=""
+    fi
+    if [ "$kubecontext" = "null" ]; then
+        kubecontext=""
+    fi
+    key="$use_global$EGS_FS$kubeconfig$EGS_FS$kubecontext"
+    if [ -z "${EGS_RESOLVED[$key]+set}" ]; then
+        read -r resolved_kubeconfig resolved_context < <(kubeaccess_precheck "cluster" "$use_global" \
+            "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT" "$kubeconfig" "$kubecontext" false 2>/dev/null) || true
+        EGS_RESOLVED[$key]="$resolved_kubeconfig$EGS_FS$resolved_context"
+    fi
+    RESOLVED_KUBECONFIG=${EGS_RESOLVED[$key]%%"$EGS_FS"*}
+    RESOLVED_CONTEXT=${EGS_RESOLVED[$key]#*"$EGS_FS"}
+}
+
+# The locks a run takes (see egs_lock_acquire): its directory, the global cluster, and the cluster of
+# every entry in the config sections named, whether or not this run uses that entry. Sets
+# EGS_LOCK_KEYS. Call it as a command, so that the clusters it works out stay known for the run.
+config_lock_keys() {
+    local yaml_file=$1 use_global kubeconfig kubecontext pair key
+    local -A pair_seen=()
+    shift
+    EGS_LOCK_KEYS=("directory $BASE_PATH")
+    pair_seen["$GLOBAL_KUBECONFIG$EGS_FS$GLOBAL_KUBECONTEXT"]=1
+    key=$(egs_cluster_lock_key "$GLOBAL_KUBECONFIG" "$GLOBAL_KUBECONTEXT") || true
+    if [ -n "$key" ]; then
+        EGS_LOCK_KEYS+=("$key")
+    fi
+    while IFS=$EGS_FS read -r _ _ use_global kubeconfig kubecontext _; do
+        resolve_cluster "$use_global" "$kubeconfig" "$kubecontext"
+        pair="$RESOLVED_KUBECONFIG$EGS_FS$RESOLVED_CONTEXT"
+        if [ -z "$RESOLVED_KUBECONFIG" ] || [ -n "${pair_seen[$pair]+set}" ]; then
+            continue
+        fi
+        pair_seen[$pair]=1
+        key=$(egs_cluster_lock_key "$RESOLVED_KUBECONFIG" "$RESOLVED_CONTEXT") || true
+        if [ -n "$key" ]; then
+            EGS_LOCK_KEYS+=("$key")
+        fi
+    done < <(config_cluster_entries "$yaml_file" "$@")
+}
+
 # Initialize skip flags with default values
 SKIP_PRECHECKS="false"
 SKIP_CONTROLLER_INSTALL="false"
@@ -3329,6 +4021,9 @@ SKIP_PROJECT_CREATION="false"
 SKIP_CLUSTER_REGISTRATION="false"
 SKIP_PREPARE_WORKER_VALUES="false"
 SKIP_WORKER_INSTALL="false"
+SKIP_ENDPOINT_CHECK="false"
+SKIP_LICENSE_CHECK="false"
+PREFLIGHT_ONLY="false"
 
 # Parse command-line arguments for options
 while [[ "$#" -gt 0 ]]; do
@@ -3358,6 +4053,15 @@ while [[ "$#" -gt 0 ]]; do
     --skip-worker-install)
         SKIP_WORKER_INSTALL="true"
         ;;
+    --skip-endpoint-check)
+        SKIP_ENDPOINT_CHECK="true"
+        ;;
+    --skip-license-check)
+        SKIP_LICENSE_CHECK="true"
+        ;;
+    --preflight-only)
+        PREFLIGHT_ONLY="true"
+        ;;
     --help)
         echo "Usage: $0 --input-yaml <yaml_file> [options]"
         echo "Options:"
@@ -3369,6 +4073,18 @@ while [[ "$#" -gt 0 ]]; do
         echo "  --skip-cluster-registration         Skip cluster registration in the controller cluster."
         echo "  --skip-prepare-worker-values        Skip preparation of worker values files."
         echo "  --skip-worker-install               Skip worker installation."
+        echo "  --skip-endpoint-check               Install even when the workload endpoint settings are missing"
+        echo "                                      (endpoint domain, auth URL, ingress class). Endpoints do not"
+        echo "                                      work until they are set."
+        echo "  --skip-license-check                Do not check for the license secret on the controller cluster."
+        echo "  --preflight-only                    Run the checks, then stop without installing anything."
+        echo "                                      Like a full run, it first writes into the config any unset"
+        echo "                                      endpoint setting it can work out: on OpenShift, and each"
+        echo "                                      worker's auth URL when inference_auth_ingress is enabled."
+        echo ""
+        echo "Before installing anything the installer checks that each cluster answers, the license, the"
+        echo "workload endpoint settings and the ingress class, and stops when one is missing. One run at a"
+        echo "time per cluster: a run stops while another run on this machine works on one of its clusters."
         echo "  --help                              Display this help message."
         exit 0
         ;;
@@ -3388,6 +4104,9 @@ if [ -z "$EGS_INPUT_YAML" ]; then
     exit 1
 fi
 
+# Releases the locks this run takes (see egs_lock_acquire), however it ends.
+trap egs_lock_release EXIT
+
 # If an input YAML file is provided, parse it
 if [ -n "$EGS_INPUT_YAML" ]; then
     echo "📂 Parsing input YAML file: $EGS_INPUT_YAML"
@@ -3397,9 +4116,25 @@ if [ -n "$EGS_INPUT_YAML" ]; then
         parse_yaml "$EGS_INPUT_YAML"
         echo "🔍 Calling validate_paths..."
         validate_paths
+        # One run at a time per cluster and per directory. --preflight-only changes nothing on the
+        # clusters (it only fills in the config), so it takes the directory lock only.
+        if [ "$PREFLIGHT_ONLY" = "true" ]; then
+            egs_lock_acquire "directory $BASE_PATH"
+        else
+            config_lock_keys "$EGS_INPUT_YAML" kubeslice_controller_egs kubeslice_ui_egs kubeslice_worker_egs
+            egs_lock_acquire "${EGS_LOCK_KEYS[@]}"
+        fi
+        # Ask every cluster the next two steps read, all at the same time.
+        preflight_probe_clusters "$EGS_INPUT_YAML"
         # The config ships with placeholder endpoint settings. Fill them in from the clusters
         # where that is possible, and say what is still to do.
         derive_workload_endpoint_settings "$EGS_INPUT_YAML"
+        # Stop before installing anything when the license or an endpoint setting is missing.
+        run_preflight_checks "$EGS_INPUT_YAML"
+        if [ "$PREFLIGHT_ONLY" = "true" ]; then
+            echo "✔️ --preflight-only: checks done, nothing installed."
+            exit 0
+        fi
     else
         echo "❌ yq command not found. Please install yq to use the --input-yaml option."
         exit 1
@@ -3417,6 +4152,11 @@ fi
 if [ "$ENABLE_INSTALL_CONTROLLER" = "true" ] && [ "$SKIP_CONTROLLER_INSTALL" != "true" ]; then
     echo "🚀 Installing or upgrading Kubeslice Controller..."
     install_or_upgrade_helm_chart "$KUBESLICE_CONTROLLER_SKIP_INSTALLATION" "$KUBESLICE_CONTROLLER_RELEASE_NAME" "$KUBESLICE_CONTROLLER_CHART_NAME" "$KUBESLICE_CONTROLLER_NAMESPACE" "$KUBESLICE_CONTROLLER_USE_GLOBAL_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONFIG" "$KUBESLICE_CONTROLLER_KUBECONTEXT" "$KUBESLICE_CONTROLLER_REPO_URL" "$KUBESLICE_CONTROLLER_USERNAME" "$KUBESLICE_CONTROLLER_PASSWORD" "$KUBESLICE_CONTROLLER_VALUES_FILE" "$KUBESLICE_CONTROLLER_INLINE_VALUES" "$KUBESLICE_CONTROLLER_IMAGE_PULL_SECRET_REPO" "$KUBESLICE_CONTROLLER_IMAGE_PULL_SECRET_USERNAME" "$KUBESLICE_CONTROLLER_IMAGE_PULL_SECRET_PASSWORD" "$KUBESLICE_CONTROLLER_IMAGE_PULL_SECRET_EMAIL" "$KUBESLICE_CONTROLLER_HELM_FLAGS" "$USE_LOCAL_CHARTS" "$LOCAL_CHARTS_PATH" "$KUBESLICE_CONTROLLER_VERSION" "$KUBESLICE_CONTROLLER_VERIFY_INSTALL" "$KUBESLICE_CONTROLLER_VERIFY_INSTALL_TIMEOUT" "$KUBESLICE_CONTROLLER_SKIP_ON_VERIFY_FAIL"
+fi
+
+# The Ingress for the inference auth server, when the config asks for one.
+if auth_ingress_enabled "$EGS_INPUT_YAML"; then
+    apply_inference_auth_ingress "$EGS_INPUT_YAML"
 fi
 
 # Process kubeslice-ui installation if enabled
@@ -3494,7 +4234,7 @@ if [ "$ENABLE_INSTALL_WORKER" = "true" ] && [ "$SKIP_WORKER_INSTALL" != "true" ]
     done
 fi
 
-trap display_summary EXIT
+trap 'egs_lock_release; display_summary' EXIT
 
 echo "========================================="
 echo "    EGS Installer Script Complete        "

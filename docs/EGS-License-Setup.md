@@ -161,6 +161,20 @@ kubectl get secret -n kubeslice-controller
 kubectl describe secret egs-license-file -n kubeslice-controller
 ```
 
+### 3.4 What the Installers Check
+
+Before installing anything, `egs-installer.sh` (and `install-egs.sh`, which applies the license from
+`--license-file` first) checks that Secret `egs-license-file` is in the controller namespace of the
+controller cluster whenever the run installs the controller, creates projects or registers
+clusters. When it is missing, the run stops and prints the fingerprint of the controller cluster to
+request a license with, instead of installing the controller and UI and then failing at project
+creation with `Invalid License`. A license whose `license-expiration` has passed gives a warning.
+To skip the check, run `egs-installer.sh` with `--skip-license-check`.
+
+The license is bound to the cluster fingerprint: a license issued for another cluster is applied
+without an error but is not valid on this one. Request it with the fingerprint of the cluster the
+controller runs on (section 1.3).
+
 ## Additional Information
 
 ### License Renewal
