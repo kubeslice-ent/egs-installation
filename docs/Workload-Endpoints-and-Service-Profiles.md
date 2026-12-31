@@ -64,13 +64,19 @@ The endpoint Ingresses carry a request rate limit. `limit-req-status-code=429` m
 controller answer requests over the limit with 429 Too Many Requests instead of ingress-nginx's
 default, 503 Service Unavailable, which clients and monitoring would read as an outage.
 
-**A. OpenShift** (tested). The controller sits behind the OpenShift router through a passthrough
-wildcard route:
+**A. OpenShift** (tested). **Before** the helm command above, let the chart's two ServiceAccounts run.
+Without this, OpenShift refuses the chart's setup job, and helm stops after five minutes with
+`timed out waiting for the condition`:
 
 ```bash
-# let the controller's ServiceAccount run
-oc adm policy add-scc-to-user nonroot-v2 -z ingress-nginx -n nginx-system
+oc create namespace nginx-system
+oc adm policy add-scc-to-user nonroot-v2 -z ingress-nginx -z ingress-nginx-admission -n nginx-system
+```
 
+After the helm command, put the controller behind the OpenShift router with a passthrough wildcard
+route:
+
+```bash
 # allow wildcard routes on the default ingress controller (once per cluster)
 oc -n openshift-ingress-operator patch ingresscontroller/default --type=merge \
   -p '{"spec":{"routeAdmission":{"wildcardPolicy":"WildcardsAllowed"}}}'
